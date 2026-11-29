@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>敏清 SwiftClean v8.4 · 官方图文与动图使用手册</title>
+<style>
+  :root {
+    --bg: #ebe7e4;
+    --paper: #ffffff;
+    --stone: #f6f4f1;
+    --ink: #16181d;
+    --muted: #52525b;
+    --subtle: #71717a;
+    --line: #e6e4e0;
+    --crimson: #e11d48;
+    --crimson-soft: #fff1f2;
+    --obsidian: #14151c;
+    --emerald: #059669;
+    --emerald-soft: #ecfdf5;
+    --amber-soft: #fffbeb;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.68;
+  }
+  .layout {
+    max-width: 1380px;
+    margin: 0 auto;
+    display: grid;
+    grid-template-columns: 290px minmax(0, 1fr);
+    gap: 24px;
+    padding: 24px;
+  }
+  /* 左侧固定目录栏 */
+  .sidebar {
+    position: sticky;
+    top: 20px;
+    align-self: start;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+    background: var(--obsidian);
+    color: #f4f4f5;
+    border-radius: 20px;
+    padding: 20px 18px;
+    box-shadow: 0 18px 40px rgba(0,0,0,0.16);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid rgba(255,255,255,0.1);
+    margin-bottom: 14px;
+  }
+  .brand-badge {
+    width: 40px; height: 40px;
+    border-radius: 12px;
+    background: linear-gradient(135deg, #fb7185, #e11d48, #3b82f6);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 18px; color: #fff;
+    flex-shrink: 0;
+  }
+  .brand-title { font-size: 16px; font-weight: 700; color: #fff; line-height: 1.25; }
+  .brand-sub { font-size: 11px; color: #a1a1aa; margin-top: 3px; }
+  .search-box {
+    width: 100%;
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(255,255,255,0.14);
+    background: rgba(255,255,255,0.07);
+    color: #fff;
+    font-size: 12.5px;
+    outline: none;
+    margin-bottom: 14px;
+  }
+  .search-box::placeholder { color: #9ca3af; }
+  .search-box:focus { border-color: #fb7185; background: rgba(255,255,255,0.11); }
+  .toc-label {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: #71717a;
+    margin: 6px 8px 8px;
+    font-weight: 700;
+  }
+  .toc-list { list-style: none; margin: 0; padding: 0; }
+  .toc-list li { margin-bottom: 4px; }
+  .toc-link {
+    display: block;
+    padding: 8px 11px;
+    border-radius: 10px;
+    color: #d4d4d8;
+    text-decoration: none;
+    font-size: 13px;
+    font-weight: 500;
+    transition: all 0.15s ease;
+  }
+  .toc-link:hover { background: rgba(255,255,255,0.08); color: #fff; }
+  .toc-link.sub {
+    padding: 5px 11px 5px 24px;
+    font-size: 12px;
+    color: #a1a1aa;
+  }
+  .creed-pill {
+    margin-top: 16px;
+    padding: 11px 12px;
+    border-radius: 12px;
+    background: rgba(225, 29, 72, 0.14);
+    border: 1px solid rgba(251, 113, 133, 0.28);
+    font-size: 11.5px;
+    color: #fecdd3;
+    line-height: 1.55;
+  }
+  /* 右侧正文区 */
+  .main {
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+  .hero {
+    background: var(--obsidian);
+    color: #fff;
+    border-radius: 22px;
+    padding: 28px 32px;
+    position: relative;
+    overflow: hidden;
+    box-shadow: 0 18px 40px rgba(0,0,0,0.12);
+  }
+  .hero::after {
+    content: "";
+    position: absolute;
+    right: -60px; top: -60px;
+    width: 260px; height: 260px;
+    background: radial-gradient(circle, rgba(225,29,72,0.35), transparent 70%);
+    pointer-events: none;
+  }
+  .hero-kicker {
+    display: inline-block;
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: rgba(225,29,72,0.22);
+    border: 1px solid rgba(251,113,133,0.4);
+    color: #fda4af;
+    font-size: 12px;
+    font-weight: 600;
+    margin-bottom: 10px;
+  }
+  .hero h1 { margin: 0 0 8px; font-size: 26px; letter-spacing: -0.01em; }
+  .hero p { margin: 0; color: #d4d4d8; font-size: 14px; max-width: 780px; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  .pill {
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.08);
+    border: 1px solid rgba(255,255,255,0.12);
+    font-size: 12px;
+    color: #f4f4f5;
+  }
+  .section-card {
+    background: var(--paper);
+    border-radius: 22px;
+    padding: 28px 32px;
+    border: 1px solid var(--line);
+    box-shadow: 0 8px 24px rgba(22,24,29,0.04);
+  }
+  .sec-num {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 8px;
+    background: var(--crimson-soft);
+    color: var(--crimson);
+    font-size: 12px;
+    font-weight: 700;
+    margin-bottom: 8px;
+  }
+  .section-card h2 {
+    margin: 0 0 8px;
+    font-size: 21px;
+    color: var(--ink);
+  }
+  .section-card h3 {
+    margin: 24px 0 10px;
+    font-size: 16.5px;
+    color: var(--ink);
+    padding-left: 10px;
+    border-left: 3.5px solid var(--crimson);
+  }
+  .lead { color: var(--muted); font-size: 14px; margin: 0 0 18px; }
+  .figure {
+    margin: 18px 0;
+    background: var(--stone);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 14px;
+    text-align: center;
+  }
+  .figure img {
+    max-width: 100%;
+    height: auto;
+    border-radius: 12px;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.10);
+    cursor: zoom-in;
+  }
+  .figcaption {
+    margin-top: 10px;
+    font-size: 12.5px;
+    color: var(--subtle);
+    font-weight: 500;
+  }
+  .gif-tag {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--crimson);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    margin-right: 6px;
+  }
+  .step-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 14px;
+    margin: 16px 0;
+  }
+  .step-box {
+    background: var(--stone);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 16px;
+  }
+  .step-box .num {
+    display: inline-flex;
+    width: 26px; height: 26px;
+    border-radius: 8px;
+    background: var(--obsidian);
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 700;
+    align-items: center; justify-content: center;
+    margin-bottom: 8px;
+  }
+  .step-box h4 { margin: 0 0 6px; font-size: 14.5px; }
+  .step-box p { margin: 0; font-size: 12.8px; color: var(--muted); }
+  table.dict {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 14px 0;
+    font-size: 13.2px;
+  }
+  table.dict th {
+    text-align: left;
+    background: #f8f7f5;
+    color: #3f3f46;
+    font-weight: 700;
+    padding: 11px 14px;
+    border-bottom: 2px solid var(--line);
+  }
+  table.dict td {
+    padding: 11px 14px;
+    border-bottom: 1px solid #f0eeeb;
+    vertical-align: top;
+    color: #27272a;
+  }
+  table.dict tr:hover td { background: #fcfbf9; }
+  .kbd {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: #f4f4f6;
+    border: 1px solid #d4d4d8;
+    font-size: 12px;
+    font-weight: 600;
+    color: #18181b;
+    white-space: nowrap;
+  }
+  .kbd.red { background: var(--crimson-soft); border-color: #fecdd3; color: var(--crimson); }
+  .kbd.green { background: var(--emerald-soft); border-color: #a7f3d0; color: var(--emerald); }
+  .callout {
+    padding: 14px 16px;
+    border-radius: 12px;
+    margin: 14px 0;
+    font-size: 13.2px;
+  }
+  .callout.safe { background: var(--emerald-soft); border-left: 4px solid var(--emerald); color: #065f46; }
+  .callout.warn { background: var(--amber-soft); border-left: 4px solid #d97706; color: #92400e; }
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  /* 点击图片全屏灯箱 */
+  .lightbox {
+    position: fixed;
+    inset: 0;
+    background: rgba(12, 13, 18, 0.88);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 9999;
+    padding: 28px;
+    cursor: zoom-out;
+  }
+  .lightbox.open { display: flex; }
+  .lightbox img { max-width: 96vw; max-height: 92vh; border-radius: 14px; box-shadow: 0 24px 60px rgba(0,0,0,0.5); }
+  @media (max-width: 980px) {
+    .layout { grid-template-columns: 1fr; }
+    .sidebar { position: static; max-height: none; }
+    .step-grid, .two-col { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<div class="layout">
+  <!-- 左侧常驻目录树 -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-badge">S</div>
+      <div>
+        <div class="brand-title">敏清 SwiftClean</div>
+        <div class="brand-sub">v8.3 官方图文与动图手册</div>
+      </div>
+    </div>
+
+    <input type="text" id="manualSearch" class="search-box" placeholder="🔍 搜索按钮或功能（如：飞书、后悔仓）"/>
+
+    <div class="toc-label">目录导航 (点击直达)</div>
+    <ul class="toc-list">
+      <li><a class="toc-link" href="#ch1">01 · 三步极速上手 & 全界面标注图</a></li>
+      <li><a class="toc-link sub" href="#ch1-map">↳ 界面 9 大功能区编号对照</a></li>
+      <li><a class="toc-link sub" href="#ch1-gif">↳ 动态总览：四大工作台巡礼 (GIF)</a></li>
+      <li><a class="toc-link" href="#ch2">02 · 顶栏、左轨与「纸面抽拉」交互</a></li>
+      <li><a class="toc-link sub" href="#ch2-sheet">↳ 铺开纸面抽拉动图演示 (GIF)</a></li>
+      <li><a class="toc-link sub" href="#ch2-sabl">↳ S / A / B / L 四级安全标准</a></li>
+      <li><a class="toc-link" href="#ch3">03 · 工作台 ①：共识清理详解</a></li>
+      <li><a class="toc-link sub" href="#ch3-gif">↳ 扫描 → 排除 → 释放动图 (GIF)</a></li>
+      <li><a class="toc-link sub" href="#ch3-btns">↳ 全部按钮与评分徽章字典</a></li>
+      <li><a class="toc-link" href="#ch4">04 · 工作台 ②：全盘透视与查重雷达</a></li>
+      <li><a class="toc-link sub" href="#ch4-dirs">↳ 子页 1：全盘未知大目录</a></li>
+      <li><a class="toc-link sub" href="#ch4-dups">↳ 子页 2：巨型与查重防误删</a></li>
+      <li><a class="toc-link sub" href="#ch4-surge">↳ 子页 3：近 7 日暴涨追凶榜</a></li>
+      <li><a class="toc-link" href="#ch5">05 · 工作台 ③：存储扩展与跨盘搬家</a></li>
+      <li><a class="toc-link sub" href="#ch5-giants">↳ 休眠 / 虚拟内存 / VHDX 瘦身</a></li>
+      <li><a class="toc-link sub" href="#ch5-move">↳ 飞书 / 微信 / 大模型无感搬 D 盘</a></li>
+      <li><a class="toc-link" href="#ch6">06 · 工作台 ④：后悔归位与常见问题</a></li>
+      <li><a class="toc-link sub" href="#ch6-vault">↳ 14 天后悔仓原路还原机制</a></li>
+      <li><a class="toc-link sub" href="#ch6-faq">↳ 用户高频疑问解答 (FAQ)</a></li>
+    </ul>
+
+    <div class="creed-pill">
+      <strong>产品信条：</strong><br/>
+      极快 · 极准 · 极全 · 极轻 · 零残留<br/>
+      关窗即彻底退出，零后台驻留，永久免费。
+    </div>
+  </aside>
+
+  <!-- 右侧主文档流 -->
+  <main class="main" id="manualContent">
+    <header class="hero">
+      <div class="hero-kicker">v8.3.0 User Guide · 点击文中任意截图或 GIF 可全屏放大查看</div>
+      <h1>敏清 SwiftClean · 全界面操作手册与按钮速查指南</h1>
+      <p>无需安装任何运行库，双击单文件 <code>SwiftClean.exe</code>（629.5 KB，不足 1MB）即刻启动。本手册采用「静态编号标注图 + 动态 GIF 演示 + 按钮字典表」三合一编排，帮您在 3 分钟内掌握全部四大工作台。</p>
+      <div class="pill-row">
+        <span class="pill">⚡ 双层工作窃取分片秒扫</span>
+        <span class="pill">🛡️ 每次扫描自动 8 重反向防误删核验</span>
+        <span class="pill">🗄️ SQLite 空闲页零删记录无损紧缩</span>
+        <span class="pill">📦 跨盘后悔仓 14 天随时一键原路归位</span>
+      </div>
+    </header>
+
+    <!-- 第一章 -->
+    <section class="section-card" id="ch1">
+      <span class="sec-num">CHAPTER 01</span>
+      <h2>三步极速上手 & 全界面 9 大区域编号总览</h2>
+      <p class="lead">第一次拿到软件不知道点哪里？只需按下面「看绿标 → 点释放 → 去扩展」三步即可稳妥腾出空间，绝不误删开机引导、聊天记录与工作文档。</p>
+
+      <div class="step-grid">
+        <div class="step-box">
+          <div class="num">1</div>
+          <h4>双击启动，看右上绿标</h4>
+          <p>启动约 7 秒自动完成 C: 盘扫描，清单右上角亮起绿色<strong>「✓ 已反向核验 · 7重防误删门禁 100% 零误伤通过」</strong>。默认仅勾选最安全的 S+A 级纯缓存。</p>
+        </div>
+        <div class="step-box">
+          <div class="num">2</div>
+          <h4>点红色「⚡ 一键放心清理」</h4>
+          <p>默认开启<strong>「跨盘后悔舱保护」</strong>，可逆文件移入 D: 盘保护 14 天，常用软件静态库采用系统 WOF 无损瘦身（不删任何文件）。</p>
+        </div>
+        <div class="step-box">
+          <div class="num">3</div>
+          <h4>还要腾几十 GB？看左轨 ② ③</h4>
+          <p>点左侧第 2 个图标查未知大文件夹与重复安装包；点第 3 个图标将休眠文件减半、将飞书/微信/模型库一键无感搬往 D: 盘。</p>
+        </div>
+      </div>
+
+      <h3 id="ch1-map">主界面 9 大核心按钮与功能区编号对照图</h3>
+      <div class="figure">
+        <img src="images/00_ui_anatomy_annotated.png" alt="敏清 SwiftClean 主界面 9 大功能区编号标注图"/>
+        <div class="figcaption">图 1-1：主工作台 9 大交互控件位置标注图（点击图片可全屏放大）</div>
+      </div>
+
+      <table class="dict">
+        <thead>
+          <tr><th style="width:160px">图上编号</th><th style="width:210px">控件名称</th><th>作用与使用说明</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="kbd red">① 四大工作台切换</span></td><td>左侧黑曜导航轨上半部</td><td>由上至下依次切换：<strong>共识清理</strong>（日常清缓存） · <strong>全盘透视</strong>（查大目录/重复包/7日暴涨） · <strong>存储扩展</strong>（系统巨兽瘦身/软件跨盘搬家） · <strong>后悔归位</strong>（一键还原）。</td></tr>
+          <tr><td><span class="kbd red">② 使用手册入口</span></td><td>左侧黑曜导航轨最底部</td><td>自上而下为：<code>↻ 重新体检</code> · <code>ⓘ 软件说明</code> · <strong><code>📖 使用手册</code>（最下方按钮）</strong>。点击书本图标即弹出内置目录速查窗，并可一键拉起本图文手册。</td></tr>
+          <tr><td><span class="kbd red">③ 分级与象限单筛</span></td><td>中栏胶囊与 2×2 黑卡</td><td>点击 <code>全部 / S必清 / A秒清 / B审慎 / L铁锁</code> 或下方四象限卡片，可单独筛选某一安全等级或来源领域的清理项。</td></tr>
+          <tr><td><span class="kbd red">④ 彩色涡流重扫球</span></td><td>中栏底部动态粒子球</td><td>点击「扫描 · 全盘体检」随时重新并发扫描当前磁盘并刷新实时可用容量。</td></tr>
+          <tr><td><span class="kbd red">⑤ 铺开纸面抽拉</span></td><td><code>◀ 铺开纸面</code> 与左边缘纸脊</td><td>点击该胶囊或按住纯白面板左边缘竖条向左拖拽，可将右侧白纸全幅铺满窗口，方便检视超长文件路径。</td></tr>
+          <tr><td><span class="kbd red">⑥ 实机 / 演练靶场</span></td><td>顶栏右侧双模式胶囊</td><td><strong>实机 C: 盘</strong>治理真实系统盘；<strong>演练靶场</strong>在沙箱临时目录内生成仿真垃圾供您体验完整清理与归位动效，100% 不碰真实文件。</td></tr>
+          <tr><td><span class="kbd red">⑦ 后悔仓保护开关</span></td><td><code>跨盘后悔舱保护</code> / <code>直接物理粉碎</code></td><td>强烈建议日常保持默认<strong>「跨盘后悔舱保护（可撤回）」</strong>；仅当电脑无第二块硬盘或确认无需反悔时再切至直接物理粉碎。</td></tr>
+          <tr><td><span class="kbd red">⑧ 清理主按钮 & 撤回</span></td><td><code>⚡ 一键放心清理</code> / <code>撤回归位</code></td><td>点击或按住红色主按钮即刻执行已勾选项；旁边「撤回归位」一键直达后悔仓时间轴还原最近批次。</td></tr>
+          <tr><td><span class="kbd red">⑨ 反向核验 & 明细</span></td><td>绿色核验回执 + 行内按钮</td><td>绿字显示本次扫描全部命中文件已通过 7 重防误删核验及扫描耗时；每行可点 <code>明细</code> 排除单个文件、点 <code>目录</code> 打开文件夹。</td></tr>
+        </tbody>
+      </table>
+
+      <h3 id="ch1-gif">全软件四大工作台与手册动态巡礼（GIF 动图）</h3>
+      <div class="figure">
+        <img src="images/gif_03_workspaces_tour.gif" alt="四大工作台与使用手册切换 GIF 动态演示"/>
+        <div class="figcaption"><span class="gif-tag">GIF 动图</span>图 1-2：从「共识清理」→「全盘大目录」→「巨型与查重」→「存储扩展」→「后悔归位」→「左下角使用手册」完整切换演示</div>
+      </div>
+    </section>
+
+    <!-- 第二章 -->
+    <section class="section-card" id="ch2">
+      <span class="sec-num">CHAPTER 02</span>
+      <h2>顶栏、窗口拖拽、纸面抽拉与 S / A / B / L 分级标准</h2>
+      <p class="lead">敏清采用无边框硬件级丝滑窗口引擎：<strong>界面内任意空白区域按住鼠标左键均可零延迟拖动窗口</strong>，右上角支持最小化、最大化/还原与关窗即退。</p>
+
+      <h3 id="ch2-sheet">特色交互：「铺开纸面」三层纸感抽拉演示（GIF 动图）</h3>
+      <div class="figure">
+        <img src="images/gif_02_paper_sheet_spread.gif" alt="纯白工作台向左铺开纸面抽拉交互 GIF 动图"/>
+        <div class="figcaption"><span class="gif-tag">GIF 动图</span>图 2-1：点击左上角「◀ 铺开纸面」或拖拽纯白面板左边缘纸脊，自由切换三栏总览与全幅沉浸长列表</div>
+      </div>
+
+      <h3 id="ch2-sabl">看懂 S / A / B / L 四级安全标签（什么默认勾、什么绝不乱勾）</h3>
+      <table class="dict">
+        <thead>
+          <tr><th style="width:130px">安全等级</th><th style="width:130px">默认勾选状态</th><th>涵盖内容与安全承诺</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="kbd green">S 必清</span></td><td>✅ 默认勾选</td><td>含锁文件的陈旧工程构建产物（如长期未动的旧编译缓存）、确定性纯临时废料，删后需要时可 100% 由包管理器重建。</td></tr>
+          <tr><td><span class="kbd green">A 秒清</span></td><td>✅ 默认勾选</td><td>浏览器网页/GPU 缓存（绝不碰密码与 Cookie）、超过 24 小时的系统冷 Temp、飞书/钉钉已升级完的旧安装包、常用软件 WOF 无损瘦身。</td></tr>
+          <tr><td><span class="kbd">B 审慎</span></td><td>⬜ 默认<strong>不勾选</strong></td><td>空间收益极大但需您本人点头确认的项目（如超 30 天下载目录旧安装包、超 180 天冷聊天视频、AI 历史会话缓冲）。勾选后建议配合「跨盘后悔舱」移走备份。</td></tr>
+          <tr><td><span class="kbd red">L 铁锁</span></td><td>🔒 物理禁选</td><td>Windows 引导与驱动（System32 / EFI / .sys）、微信聊天记录库（Msg / db_storage）与接收的合同文档、设计/视频工程原稿（.psd / .fig / .dwg / .prproj）、AI 大模型完整权重（.gguf / .safetensors）。</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 第三章 -->
+    <section class="section-card" id="ch3">
+      <span class="sec-num">CHAPTER 03</span>
+      <h2>工作台 ①：共识清理（单文件免删抽屉、WOF 无损瘦身与评分）</h2>
+      <p class="lead">所有进入「共识清理」的规则均对齐 BleachBit、Winapp2、Dism++ 与 Mole 四大开源项目的交叉验证白名单，并经过 NTFS 实时时间戳与硬链接饱和度精算。</p>
+
+      <h3 id="ch3-gif">完整清理流程动态演示：自动体检 → 展开明细排除单文件 → 释放动效（GIF 动图）</h3>
+      <div class="figure">
+        <img src="images/gif_01_clean_and_burst.gif" alt="扫描、展开明细排除单个文件与一键释放 GIF 动图"/>
+        <div class="figcaption"><span class="gif-tag">GIF 动图</span>图 3-1：扫描核验通过 → 点开「明细」抽屉取消想保留的单文件 → 一键释放并迁入跨盘后悔仓</div>
+      </div>
+
+      <div class="two-col">
+        <div class="figure" style="margin:0">
+          <img src="images/02_clean_detail_drawer.png" alt="点击明细按钮展开样本文件免删抽屉"/>
+          <div class="figcaption">图 3-2：点击行内「明细」展开具体文件，取消勾选即可免删保护该文件</div>
+        </div>
+        <div class="figure" style="margin:0">
+          <img src="images/03_sheet_spread_full.png" alt="铺开纸面全幅模式检视清单"/>
+          <div class="figcaption">图 3-3：「铺开纸面」全幅模式，右侧空间与路径一目了然</div>
+        </div>
+      </div>
+
+      <h3 id="ch3-btns">共识清理页按钮与指标详解</h3>
+      <table class="dict">
+        <thead>
+          <tr><th style="width:210px">界面元素</th><th>功能说明与贴心细节</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="kbd">搜索清理项或路径...</span></td><td>顶栏实时搜索框：输入关键词（如 <code>Edge</code>、<code>Temp</code>、<code>VS Code</code>）即时过滤下方列表。</td></tr>
+          <tr><td><span class="kbd">常用软件无损瘦身 (不删文件)</span></td><td>调用 Windows 10/11 原生内核 <code>WOF XPRESS8K</code> 算法对未压缩的低熵二进制静态库做透明无损压实，<strong>1 个字节都不删</strong>，桌面软件照常秒开，且扫描期自动剔除已压缩文件绝不虚标。</td></tr>
+          <tr><td><span class="kbd">评分徽章（如 A · 73）</span></td><td><code>SwiftScore = 空间收益 V(0~40) + 沉睡冷度 C(0~35) + 可逆安全度 R(0~25)</code>。点击任意清理行，上方即显示该项三维得分拆解。</td></tr>
+          <tr><td><span class="kbd">明细</span> / <span class="kbd">目录</span></td><td><code>明细</code> 在当前行下方展开体积最大的样本文件供逐个核查或取消勾选；<code>目录</code> 直接唤起资源管理器打开所在物理路径。</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 第四章 -->
+    <section class="section-card" id="ch4">
+      <span class="sec-num">CHAPTER 04</span>
+      <h2>工作台 ②：全盘透视与查重雷达（三大子页逐一拆解）</h2>
+      <p class="lead">切换到左侧第 2 个雷达图标时，顶部大仪表盘会自动折叠收起，多释放出 218px 纵向视野专注于全盘深度排查。右上角提供三个子标签页切换：</p>
+
+      <h3 id="ch4-dirs">子页 1 · 全盘大目录（揪出白名单之外的空间大户）</h3>
+      <div class="figure">
+        <img src="images/04_radar_giant_dirs.png" alt="全盘大目录透视镜界面截图"/>
+        <div class="figcaption">图 4-1：「全盘大目录」极速列出全盘前 28 个最大文件夹，并给出白话治理建议</div>
+      </div>
+      <div class="callout safe">
+        <strong>怎么看右侧白话标签？</strong>
+        标注 <code>名单外盲区</code> 代表您自建的大型项目或下载目录（点击右侧 <code>打开核查</code> 自行确认）；标注 <code>不可删 · 可搬D盘</code> 代表飞书/微信/AI模型等活跃数据目录（切勿硬删，去第 3 页「存储扩展」一键无感搬到 D 盘即可）；标注 <code>系统与软件 · 勿删</code> 已自动上锁保护。
+      </div>
+
+      <h3 id="ch4-dups">子页 2 · 巨型与查重（智能置顶可移备份，锁死运行库防破坏）</h3>
+      <div class="figure">
+        <img src="images/05_radar_duplicates.png" alt="巨型文件与重复包雷达界面截图"/>
+        <div class="figcaption">图 4-2：「巨型与查重」将可安全移入后悔仓的用户压缩包/安装包置顶，对软件内部同名组件严格只读上锁</div>
+      </div>
+      <p>许多查重工具会把飞书、豆包、VS Code 各自安装目录下的同名运行库（如 <code>icudtl.dat</code>、<code>resources.pak</code>）当成“重复文件”骗用户勾选，删完软件直接打不开！敏清通过<strong>路径语义锁 + NTFS MFT 硬链接识别</strong>：只有用户目录（下载/桌面/文档）中孤立的大压缩包、旧安装包、旧录屏才开放橙色 <code>可移走备份</code> 勾选框（且仅移入 D: 盘后悔仓，绝不直接抹除）；对于 <code>hiberfil.sys</code> 等系统巨兽则提供蓝色 <code>去释放 →</code> 按钮一键跳往第 3 页安全瘦身。</p>
+
+      <h3 id="ch4-surge">子页 3 · 7日增长（谁在最近一周偷偷吃掉 C 盘？）</h3>
+      <div class="figure">
+        <img src="images/06_radar_7day_surge.png" alt="近7日空间增长追踪界面截图"/>
+        <div class="figcaption">图 4-3：「7日增长」自动对比历史快照基线，定位近 7 天新增体积最猛的目录与头号大文件</div>
+      </div>
+    </section>
+
+    <!-- 第五章 -->
+    <section class="section-card" id="ch5">
+      <span class="sec-num">CHAPTER 05</span>
+      <h2>工作台 ③：存储扩展实验室（不删文件腾出数十 GB）</h2>
+      <p class="lead">当常规缓存清完后 C 盘依然吃紧，点击左侧第 3 个六边形图标进入「存储扩展」。这里包含两大治本杀手锏：<strong>三大系统吞盘巨兽无损调优</strong>与<strong>桌面软件/大模型跨盘无感搬家</strong>。</p>
+
+      <div class="figure">
+        <img src="images/07_storage_lab.png" alt="存储扩展实验室界面截图"/>
+        <div class="figcaption">图 5-1：「存储扩展」集成休眠三态调优、虚拟内存跨盘接管、WSL2 压实与飞书/微信/模型库无感搬家</div>
+      </div>
+
+      <h3 id="ch5-giants">模块 A：三大系统吞盘巨兽调优按钮说明</h3>
+      <table class="dict">
+        <thead>
+          <tr><th style="width:200px">系统巨兽</th><th style="width:230px">可选操作按钮</th><th>效果与可逆性</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>系统休眠镜像</strong><br/><code>C:\hiberfil.sys</code></td><td><code>精简为 40%</code> / <code>彻底关闭休眠</code> / <code>恢复默认</code></td><td><strong>强烈推荐「精简为 40%」</strong>：保留 Windows 10/11 快速启动的同时立省一半以上体积（32GB 内存机器可瞬间腾出 6~8 GB），无需重启立即生效，随时可点恢复默认。</td></tr>
+          <tr><td><strong>虚拟内存分页文件</strong><br/><code>C:\pagefile.sys</code></td><td><code>迁往 D: 托管</code> / <code>恢复自动管理</code></td><td>在 D: 盘建立系统托管分页池并将 C: 盘缩减至仅保留蓝屏诊断最小额（或释放数 GB~十余 GB），重启电脑后生效；点「恢复自动管理」即可一键切回默认。</td></tr>
+          <tr><td><strong>WSL2 / Docker 虚拟盘</strong><br/><code>ext4.vhdx</code></td><td><code>瘦身释放</code></td><td>Linux 子系统或 Docker 删文件后 <code>.vhdx</code> 不会自动缩容。点击后自动温和停机并执行紧缩回收空洞扇区，100% 不损容器与代码数据。</td></tr>
+          <tr><td><strong>内嵌多分区缓存与AI冷会话</strong><br/><code>PartitionsV2 / History</code></td><td><code>共识清理 A/B 级</code>（v8.3 新增）</td><td>结构签名识别飞书、钉钉、Slack 等深层多分区纯缓存与 Copilot <code>debug-logs</code>（硬锁保护 <code>Cookies</code>、<code>sdk_storage</code> 与 <code>memory-tool</code>）；B 级支持将超 14 天冷 <code>chatEditingSessions</code> 与超 30 天 <code>User\History</code> 冷快照桶迁入后悔仓，近 30 天编辑撤回轴完整保留。</td></tr>
+          <tr><td><strong>应用数据库空洞紧缩</strong><br/><code>state.vscdb / History</code></td><td><code>无损紧缩</code>（v8.2 新增）</td><td>零写入 100B 头部探针识别编辑器与浏览器状态库内部的闲置 Freelist 空洞页；点击后先做原位备份（<code>._sc_vac_bak</code>）再调用系统内置 <code>winsqlite3.dll</code> 压实，<strong>不删任何一条历史记录与配置</strong>，且硬拦截一切密码与聊天库。</td></tr>
+          <tr><td><strong>已卸载孤儿残留隔离</strong><br/><code>全盘大目录页签</code></td><td><code>移入后悔仓</code>（v8.2 新增）</td><td>经注册表、安装目录、活跃进程、0可执行体与90天冷度五道门禁核验后标记「疑似卸载残留」，绝不自动硬删，点击即可安全迁入 D 盘后悔仓保留 14 天。</td></tr>
+        </tbody>
+      </table>
+
+      <h3 id="ch5-move">模块 B：桌面软件与 AI 模型库「无感跨盘软链搬家」怎么用？</h3>
+      <ol style="font-size:13.5px;color:#27272a;padding-left:20px;">
+        <li><strong>选目标大盘：</strong>在列表上方确认目标盘符（默认自动选中剩余空间最大的本地 NTFS 固定硬盘，如 <code>D:\SwiftClean_Apps</code>；自动拦截 U 盘/移动硬盘以防拔出后软件报错）。</li>
+        <li><strong>点搬迁按钮：</strong>找到体积数 GB 的飞书、钉钉、微信数据目录、Ollama / HuggingFace 模型库（或点击右上角 <code>+ 自选大文件夹搬家</code>）：
+          <ul>
+            <li>若软件未运行，直接点击 <span class="kbd red">一键无感搬往 D: 盘</span>；</li>
+            <li>若飞书/钉钉正在后台运行，按钮会智能变为 <span class="kbd red">一键退飞书并搬 D 盘</span>，点击后自动温和关闭应用 → 完整带权限克隆到 D: 盘 → 校验无误后在 C: 盘原路径建立内核级透明目录联接（NTFS Junction）。</li>
+          </ul>
+        </li>
+        <li><strong>搬完怎么用？</strong>像平时一样直接打开桌面上的飞书/微信图标即可，聊天记录、登录态、快捷键 100% 原样保留！今后新产生的缓存与接收文件全部自动落入 D: 盘，不再占用 C: 盘一分毫。</li>
+        <li><strong>想搬回 C: 盘？</strong>已搬迁项目右侧会显示绿色的 <span class="kbd green">无损迁回 C: 盘</span> 按钮，随时一键原路还原。</li>
+      </ol>
+      <div class="callout warn">
+        <strong>小贴士 · 点前方描述看白话原理：</strong>在「存储扩展」每张卡片上，直接点击左侧文字描述区域，会浮出无遮挡白话详情卡解释原理；鼠标移开或滚动滚轮即自动收起。
+      </div>
+    </section>
+
+    <!-- 第六章 -->
+    <section class="section-card" id="ch6">
+      <span class="sec-num">CHAPTER 06</span>
+      <h2>工作台 ④：跨盘后悔归位时间轴、软件内手册与常见问题 FAQ</h2>
+      <p class="lead">点击左侧第 4 个小锁图标（或主界面「撤回归位」按钮），即可进入后悔归位中心。所有经后悔仓保护清理或从雷达移走的文件都在此按时间批次清晰列明。</p>
+
+      <h3 id="ch6-vault">后悔仓时间轴与内置手册界面预览</h3>
+      <div class="two-col">
+        <div class="figure" style="margin:0">
+          <img src="images/08_vault_timeline.png" alt="后悔归位批次时间轴界面截图"/>
+          <div class="figcaption">图 6-1：「后悔归位」按批次展示隔离时间、到期倒计时，支持一键原路归位或彻底释放</div>
+        </div>
+        <div class="figure" style="margin:0">
+          <img src="images/10_inapp_manual_modal.png" alt="点击左下角书本按钮弹出的内置目录手册"/>
+          <div class="figcaption">图 6-2：点击软件最左下角「📖」按钮随时唤起内置 6 章速查手册，点右上红钮打开本网页</div>
+        </div>
+      </div>
+
+      <h3 id="ch6-faq">用户高频问题解答 (FAQ)</h3>
+      <table class="dict">
+        <thead>
+          <tr><th style="width:280px">常见疑问</th><th>权威解答</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Q1：清理后会不会导致电脑蓝屏、开不了机，或者把软件删坏？</strong></td><td><strong>绝不会。</strong>第一，开机引导区（EFI/BCD/System32/*.sys）、注册表在册 MSI 安装源、AppData 运行组件均被编译期 L0 硬锁物理屏蔽；第二，每次扫描结束自动执行 7 重反向安全核验；第三，默认开启跨盘后悔仓保护。上线前每次构建均通过 41 项沙箱自动化测试与 17 枚高危金丝雀 SHA-256 零误伤校验。</td></tr>
+          <tr><td><strong>Q2：清理微信/企微/飞书项，会把我的聊天记录或收到的合同删掉吗？</strong></td><td><strong>绝不会。</strong>默认勾选的仅是缩略图渲染缓存与已完成升级的旧版升级包（<code>*-updater</code>）；聊天数据库（<code>Msg / db_storage</code>）及接收的 Word / Excel / PDF / CAD 文档属于 L0 铁锁禁区，引擎连勾选项都不会生成。</td></tr>
+          <tr><td><strong>Q3：如果我清理完后在原文件夹新建了同名文件，再点「原路归位」会覆盖我的新文件吗？</strong></td><td><strong>不会覆盖！</strong>敏清具备归位冲突保护：若检测到原路径已有修改时间更新的同名文件，您的新文件 100% 保留不动，后悔仓里的旧文件会自动改名为 <code>文件名 (后悔仓归位_批次号).扩展名</code> 并存还原。</td></tr>
+          <tr><td><strong>Q4：清理或跨盘搬家到一半突然电脑断电/死机怎么办？</strong></td><td>敏清内置数据库级 <strong>WAL 预写事务日志</strong>（<code>manifest.wal.tsv</code>）与搬家原位备份锁（<code>._sc_migrating_bak</code>）。下次打开软件时会自动扫描并对账自愈，绝不丢文件。</td></tr>
+          <tr><td><strong>Q5：软件关掉后还会在后台偷偷运行或开机自启吗？</strong></td><td><strong>零驻留、零自启、零联网。</strong>不写注册表自启动项、不装后台服务、不驻留系统托盘。点右上角 <code>✕</code> 关窗后进程 100% 彻底退出，实现真正的「极快 · 极准 · 极全 · 极轻 · 零残留」。</td></tr>
+        </tbody>
+      </table>
+
+      <div class="figure">
+        <img src="images/09_about_v83.png" alt="敏清 SwiftClean v8.3 软件说明页"/>
+        <div class="figcaption">图 6-3：左侧倒数第二个 <code>ⓘ</code> 按钮打开「软件说明」，查看版本更新简志与作者联系方式</div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- 全屏图片灯箱 -->
+<div class="lightbox" id="lightbox" onclick="this.classList.remove('open')">
+  <img id="lightboxImg" src="" alt="放大预览"/>
+</div>
+
+<script>
+  // 单文件独立释放或无图预览模式优雅降级（隐藏缺失图片裂图框，保留图注与完整正文）
+  document.querySelectorAll('.figure img').forEach(function(img) {
+    img.addEventListener('error', function() {
+      img.style.display = 'none';
+      var fig = img.closest('.figure');
+      if (fig && !fig.querySelector('.standalone-img-hint')) {
+        var hint = document.createElement('div');
+        hint.className = 'standalone-img-hint';
+        hint.style.cssText = 'padding:12px 16px;background:#f8fafc;color:#64748b;font-size:12px;border-bottom:1px dashed #e2e8f0;';
+        hint.textContent = '📷 实机界面演示图（完整解压绿色便携包或置于 docs 同级目录即可查看高清原图与 GIF 动图）';
+        fig.insertBefore(hint, fig.firstChild);
+      }
+    });
+    // 点击任意截图或 GIF 全屏高清放大
+    img.addEventListener('click', function() {
+      var lb = document.getElementById('lightbox');
+      document.getElementById('lightboxImg').src = img.src;
+      lb.classList.add('open');
+    });
+  });
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape') document.getElementById('lightbox').classList.remove('open');
+  });
+
+  // 左侧搜索框实时高亮与筛选章节
+  var searchInput = document.getElementById('manualSearch');
+  searchInput.addEventListener('input', function() {
+    var q = (searchInput.value || '').trim().toLowerCase();
+    var sections = document.querySelectorAll('.section-card');
+    sections.forEach(function(sec) {
+      if (!q) {
+        sec.style.display = '';
+        return;
+      }
+      var match = (sec.innerText || '').toLowerCase().indexOf(q) >= 0;
+      sec.style.display = match ? '' : 'none';
+    });
+  });
+</script>
+</body>
+</html>

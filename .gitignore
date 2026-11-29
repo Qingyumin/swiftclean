@@ -1,0 +1,9 @@
+# Protect release signing private key (never commit private key!)
+build/signing/release-signing-private.xml
+*.old*
+*.new_*
+
+# Keep large portable ZIP archives & test runs out of git tree (published via GitHub Releases)
+release/*.zip
+verification/
+screenshots/

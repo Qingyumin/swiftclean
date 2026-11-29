@@ -1,0 +1,19 @@
+<Configuration>
+  <!-- 敏清 SwiftClean · Windows 10/11 原生一次性沙盒测试配置 -->
+  <!-- 硬件级安全保证：宿主机编译目录以 ReadOnly=true 只读挂载，沙盒内任何操作绝对无法修改工作电脑真实文件；关闭窗口即刻销毁 -->
+  <VGpu>Enable</VGpu>
+  <Networking>Disable</Networking>
+  <ClipboardRedirection>Disable</ClipboardRedirection>
+  <MemoryInMB>4096</MemoryInMB>
+  <MappedFolders>
+    <MappedFolder>
+      <!-- 将此处替换为你的本地构建产物目录绝对路径 -->
+      <HostFolder>D:\Project-XERP\xerp-pp-vscode\DSH-NEW\output\swiftclean</HostFolder>
+      <SandboxFolder>C:\Users\WDAGUtilityAccount\Desktop\SwiftCleanReadOnly</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\WDAGUtilityAccount\Desktop\SwiftCleanReadOnly\testing\New-MockTargetRange.ps1" -SeedSandboxCDrive</Command>
+  </LogonCommand>
+</Configuration>
