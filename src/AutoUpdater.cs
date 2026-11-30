@@ -37,12 +37,12 @@ namespace SwiftClean
         public const string AuthorRsaPublicKeyXml =
             "<RSAKeyValue><Modulus>vXYD5Dbb3pu7J3nzutznvDtcpByz45Gk9aVaYTePyS2D4e+W7Pa7GihrGl53YgAkIJDW/YxsLg9cpJ2nn2R2gyc22TAI4rgyiML5BOcDeYe7Rnt1KYyLz7sTZJxWrFNbFRex6PwTluh2XFPRoAMv+95C4tkfTkt044fv/HGZvgme993TbWgDTdnAHGHIxYXzsus58lwIYpiXD6v71s5/sWcrQE9Qae3aL2WbrRenMVIv9oeqNAFdY/HFf0vQTTo2xobHI6gda8C2YKCCJnz6rifSFa0zRa2w3rw4BwceKr/4hSJUyjxpkEKkrk00mD3vsHpd//sb8YoIfAXB9ILCkQ==</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>";
 
-        // 多源容灾清单：1. 环境变量/测试源 → 2. jsDelivr 全球免费国内直连 CDN → 3. Cloudflare Pages → 4. GitHub Pages 原站
+        // 多源容灾清单：1. GitHub Pages 官方主站 (Fastly CDN 实时生效) → 2. GitHub Raw 实时源 → 3. jsDelivr 全球镜像兜底
         private static readonly string[] DefaultFeedEndpoints = new string[]
         {
-            "https://cdn.jsdelivr.net/gh/Qingyumin/Qingyumin.github.io@main/releases/swiftclean/version.json",
-            "https://qingyumin.pages.dev/releases/swiftclean/version.json",
-            "https://qingyumin.github.io/releases/swiftclean/version.json"
+            "https://qingyumin.github.io/releases/swiftclean/version.json",
+            "https://raw.githubusercontent.com/Qingyumin/Qingyumin.github.io/main/releases/swiftclean/version.json",
+            "https://cdn.jsdelivr.net/gh/Qingyumin/Qingyumin.github.io@main/releases/swiftclean/version.json"
         };
 
         private static string GetDisableFlagFilePath()
@@ -196,7 +196,9 @@ namespace SwiftClean
                         info.ResolvedFromEndpoint = url;
                         if (CompareVersions(info.LatestVersion, CurrentAppVersion) > 0)
                             return info;
-                        return null; // 已是最新或更高版本，无需继续轮询备用节点
+                        // 若首个镜像节点因 CDN 缓存尚未刷新而返回旧版本号，继续核验下一权威节点，杜绝漏报新版本
+                        if (!string.IsNullOrEmpty(customEndpointOverride))
+                            return null;
                     }
                 }
                 catch
