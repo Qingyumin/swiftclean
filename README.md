@@ -9,11 +9,11 @@
 面向 Windows 10 / 11 的单文件原生系统盘（C: 盘）与数据盘（D: / E: 盘）全栈空间治理工具  
 融合 **开源验证白名单秒清 · 非系统盘只读空间分析与白名单 · 全盘盲区雷达 · 系统巨兽瘦身 · 无感跨盘搬家 · 跨盘后悔仓可撤回** 于一体
 
-[![Version](https://img.shields.io/badge/version-v8.6.0-e11d48?style=flat-square)](#)
-[![Binary Size](https://img.shields.io/badge/single_exe-770_KB_(<1MB)-10b981?style=flat-square)](#)
+[![Version](https://img.shields.io/badge/version-v8.7.0-e11d48?style=flat-square)](#)
+[![Binary Size](https://img.shields.io/badge/single_exe-779_KB_(<1MB)-10b981?style=flat-square)](#)
 [![Platform](https://img.shields.io/badge/platform-Windows_10_%2F_11_(x64)-0ea5e9?style=flat-square)](#)
 [![Zero Dependency](https://img.shields.io/badge/runtime-Native_.NET_4.8_%2B_Win32_(Zero_Install)-6366f1?style=flat-square)](#)
-[![Safety Gate](https://img.shields.io/badge/safety_audit-65%2F65_Sandbox_%2B_9--Gate_Reverse_Verify-059669?style=flat-square)](#)
+[![Safety Gate](https://img.shields.io/badge/safety_audit-66%2F66_Sandbox_%2B_9--Gate_Reverse_Verify-059669?style=flat-square)](#)
 [![Background](https://img.shields.io/badge/background_daemon-0_Resident_%2F_0_Telemetry-18181b?style=flat-square)](#)
 
 [**📖 图文与动图使用手册 (HTML)**](docs/使用手册_敏清SwiftClean图文指南.html) · [**📘 Markdown 使用指南**](docs/USER_MANUAL.md) · [**⚡ 一键原生编译**](#-零依赖一键从源码编译) · [**🛡️ 安全与核心算法**](#-核心架构与算法创新)

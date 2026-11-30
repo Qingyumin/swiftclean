@@ -1293,6 +1293,17 @@ namespace SwiftClean
         private TextBlock _txtTopUpdatePill;
         private UpdateManifestInfo _pendingUpdateInfo;
         private bool _isUpdatingSelf;
+        private string _autoPromptedVersionInSession = "";
+        private Border _updateModalOverlay;
+        private TextBlock _updVerBadgeTxt;
+        private TextBlock _updSubMetaTxt;
+        private StackPanel _updChangelogHost;
+        private Border _updLiveBanner;
+        private TextBlock _updLiveBannerTxt;
+        private Border _updLaterBtn;
+        private Border _updConfirmBtn;
+        private TextBlock _updConfirmTxt;
+        private Border _updWebLinkBtn;
 
         private TextBlock _txtHeroSelectedBig;
         private TextBlock _txtHeroSubCaption;
@@ -1511,6 +1522,15 @@ namespace SwiftClean
                     if (ke.Key == Key.Enter)
                     {
                         ResolveSwiftDialog(1);
+                        ke.Handled = true;
+                        return;
+                    }
+                }
+                if (_updateModalOverlay != null && _updateModalOverlay.Visibility == Visibility.Visible)
+                {
+                    if (ke.Key == Key.Escape && !_isUpdatingSelf)
+                    {
+                        HideUpdateModal();
                         ke.Handled = true;
                         return;
                     }
@@ -1867,6 +1887,11 @@ namespace SwiftClean
             _manualModalOverlay = BuildManualModalOverlay();
             Panel.SetZIndex(_manualModalOverlay, 965);
             _layeredStage.Children.Add(_manualModalOverlay);
+
+            // 原生高定版本升级卡片遮罩层（温润白纸质感 + 多行完整更新亮点 + 行内验签热替换进度）
+            _updateModalOverlay = BuildUpdateModalOverlay();
+            Panel.SetZIndex(_updateModalOverlay, 982);
+            _layeredStage.Children.Add(_updateModalOverlay);
 
             // 统一品牌高定轻量对话框遮罩层（彻底取代系统原生老旧 MessageBox 弹窗）
             _dialogModalOverlay = BuildSwiftDialogOverlay();
@@ -3110,7 +3135,7 @@ namespace SwiftClean
         {
             Grid top = new Grid { Background = Brushes.Transparent };
             top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(224) });
+            top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(160) });
             top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -3177,8 +3202,8 @@ namespace SwiftClean
             };
             _txtSearchPlaceholder = new TextBlock
             {
-                Text = "搜索清理项或路径...",
-                FontSize = 12.2,
+                Text = "搜索清理项...",
+                FontSize = 12.0,
                 Foreground = BrInkMuted,
                 VerticalAlignment = VerticalAlignment.Center,
                 IsHitTestVisible = false,
@@ -3301,23 +3326,31 @@ namespace SwiftClean
             {
                 Height = 28,
                 CornerRadius = new CornerRadius(14),
-                Background = BrCrimsonSoft,
-                BorderBrush = BrCrimson,
+                Background = Freeze(new SolidColorBrush(Color.FromRgb(0xEC, 0xFD, 0xF5))),
+                BorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x6E, 0xE7, 0xB7))),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(11, 0, 11, 0),
-                Margin = new Thickness(0, 0, 8, 0),
+                Padding = new Thickness(9.5, 0, 9.5, 0),
+                Margin = new Thickness(0, 0, 7, 0),
                 Cursor = Cursors.Hand,
                 Visibility = Visibility.Collapsed
             };
             _txtTopUpdatePill = new TextBlock
             {
-                Text = "↑ 发现新版本 · 点击 1 秒升级",
-                FontSize = 11.2,
+                Text = "● 新版可升级",
+                FontSize = 11.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = BrCrimson,
+                Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x06, 0x5F, 0x46))),
                 VerticalAlignment = VerticalAlignment.Center
             };
             _btnTopUpdatePill.Child = _txtTopUpdatePill;
+            _btnTopUpdatePill.MouseEnter += delegate
+            {
+                _btnTopUpdatePill.Background = Freeze(new SolidColorBrush(Color.FromRgb(0xD1, 0xFA, 0xE5)));
+            };
+            _btnTopUpdatePill.MouseLeave += delegate
+            {
+                _btnTopUpdatePill.Background = Freeze(new SolidColorBrush(Color.FromRgb(0xEC, 0xFD, 0xF5)));
+            };
             _btnTopUpdatePill.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
@@ -3964,7 +3997,7 @@ namespace SwiftClean
                 if (_scanOrbBtn != null)
                     _scanOrbBtn.SetStagnantMode(false);
                 if (_txtSearchPlaceholder != null)
-                    _txtSearchPlaceholder.Text = "搜索清理项或路径...";
+                    _txtSearchPlaceholder.Text = "搜索清理项...";
                 if (_txtQuadSectionHead != null)
                     _txtQuadSectionHead.Text = "四象限来源分布 (点击单筛)";
                 RefreshGradePillVisuals();
@@ -9611,6 +9644,346 @@ namespace SwiftClean
             ResolveSwiftDialog(choice);
         }
 
+        private Border BuildUpdateModalOverlay()
+        {
+            Border backdrop = new Border
+            {
+                CornerRadius = new CornerRadius(24),
+                Background = Freeze(new SolidColorBrush(Color.FromArgb(0x78, 0x0C, 0x0C, 0x10))),
+                Visibility = Visibility.Collapsed
+            };
+            backdrop.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (ReferenceEquals(e.OriginalSource, backdrop) && !_isUpdatingSelf)
+                {
+                    e.Handled = true;
+                    HideUpdateModal();
+                }
+            };
+
+            Border card = new Border
+            {
+                Width = 448,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                CornerRadius = new CornerRadius(18),
+                Background = Brushes.White,
+                BorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xE6, 0xE8, 0xEC))),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(22, 19, 22, 18)
+            };
+            card.Effect = new DropShadowEffect
+            {
+                BlurRadius = 38,
+                ShadowDepth = 12,
+                Direction = 270,
+                Color = Colors.Black,
+                Opacity = 0.22
+            };
+            card.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+            };
+
+            StackPanel root = new StackPanel();
+
+            // 1. 顶部品牌徽标 + 版本跃迁标题 + 右上角圆角关闭钮
+            Grid headGrid = new Grid { Margin = new Thickness(0, 0, 0, 14) };
+            headGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            headGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            headGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border logoBox = new Border
+            {
+                Width = 42,
+                Height = 42,
+                CornerRadius = new CornerRadius(11),
+                Background = Freeze(new SolidColorBrush(Color.FromRgb(0x14, 0x15, 0x1C))),
+                Margin = new Thickness(0, 0, 12, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Image logoImg = new Image
+            {
+                Width = 28,
+                Height = 28,
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Source = LoadEmbeddedBrandLogo(false)
+            };
+            RenderOptions.SetBitmapScalingMode(logoImg, BitmapScalingMode.HighQuality);
+            logoBox.Child = logoImg;
+            Grid.SetColumn(logoBox, 0);
+            headGrid.Children.Add(logoBox);
+
+            StackPanel titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            StackPanel titleRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            titleRow.Children.Add(new TextBlock
+            {
+                Text = "发现新版本",
+                FontSize = 15.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x16, 0x18, 0x1D))),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            Border verPill = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Background = Freeze(new SolidColorBrush(Color.FromRgb(0xEC, 0xFD, 0xF5))),
+                BorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xA7, 0xF3, 0xD0))),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(7, 1.5, 7, 1.5),
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _updVerBadgeTxt = new TextBlock
+            {
+                Text = "v8.7.0",
+                FontSize = 10.8,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x04, 0x78, 0x57)))
+            };
+            verPill.Child = _updVerBadgeTxt;
+            titleRow.Children.Add(verPill);
+            titleStack.Children.Add(titleRow);
+
+            _updSubMetaTxt = new TextBlock
+            {
+                Text = "当前版本 v" + AutoUpdater.CurrentAppVersion + "  ·  单文件免安装热升级",
+                FontSize = 11.2,
+                Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B))),
+                Margin = new Thickness(0, 3, 0, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            titleStack.Children.Add(_updSubMetaTxt);
+            Grid.SetColumn(titleStack, 1);
+            headGrid.Children.Add(titleStack);
+
+            Border btnClose = new Border
+            {
+                Width = 30,
+                Height = 30,
+                CornerRadius = new CornerRadius(9),
+                Background = Freeze(new SolidColorBrush(Color.FromRgb(0xF5, 0xF6, 0xF8))),
+                VerticalAlignment = VerticalAlignment.Top,
+                Cursor = Cursors.Hand,
+                Child = MakeStrokeIcon("M 5.5,5.5 L 12.5,12.5 M 12.5,5.5 L 5.5,12.5", Color.FromRgb(0x52, 0x52, 0x5B))
+            };
+            btnClose.MouseEnter += delegate
+            {
+                if (_isUpdatingSelf) return;
+                btnClose.Background = Freeze(new SolidColorBrush(Color.FromRgb(0xFE, 0xE2, 0xE2)));
+                btnClose.Child = MakeStrokeIcon("M 5.5,5.5 L 12.5,12.5 M 12.5,5.5 L 5.5,12.5", Color.FromRgb(0xDC, 0x26, 0x26));
+            };
+            btnClose.MouseLeave += delegate
+            {
+                btnClose.Background = Freeze(new SolidColorBrush(Color.FromRgb(0xF5, 0xF6, 0xF8)));
+                btnClose.Child = MakeStrokeIcon("M 5.5,5.5 L 12.5,12.5 M 12.5,5.5 L 5.5,12.5", Color.FromRgb(0x52, 0x52, 0x5B));
+            };
+            btnClose.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                if (!_isUpdatingSelf)
+                    HideUpdateModal();
+            };
+            Grid.SetColumn(btnClose, 2);
+            headGrid.Children.Add(btnClose);
+            root.Children.Add(headGrid);
+
+            // 2. 暖石白纸面更新内容清单（完整自动换行展示，绝不截断省略）
+            Border changelogBox = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Background = Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0xF8, 0xFA))),
+                BorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xEC, 0xEE, 0xF2))),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14, 11, 14, 11),
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            StackPanel changelogWrap = new StackPanel();
+            changelogWrap.Children.Add(new TextBlock
+            {
+                Text = "本次更新亮点",
+                FontSize = 11.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x33, 0x41, 0x55))),
+                Margin = new Thickness(0, 0, 0, 7)
+            });
+            _updChangelogHost = new StackPanel();
+            changelogWrap.Children.Add(_updChangelogHost);
+            changelogBox.Child = changelogWrap;
+            root.Children.Add(changelogBox);
+
+            // 3. 实时安全验签与下载状态条（默认显示安全背书，点击升级后就地切换为实时进度）
+            _updLiveBanner = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0xFA, 0xFC))),
+                BorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xEA, 0xEC, 0xF0))),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(11, 7.5, 11, 7.5),
+                Margin = new Thickness(0, 0, 0, 15)
+            };
+            _updLiveBannerTxt = new TextBlock
+            {
+                Text = "✓ RSA-2048 官方签名与 SHA-256 校验 · 秒级原地热替换（保留白名单与隔离仓记录）",
+                FontSize = 10.6,
+                Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B))),
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 15.8
+            };
+            _updLiveBanner.Child = _updLiveBannerTxt;
+            root.Children.Add(_updLiveBanner);
+
+            // 4. 底部操作栏：左侧前往发布页轻链接 + 右侧「稍后再说 / 立即一键升级」
+            Grid footRow = new Grid();
+            footRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            footRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _updWebLinkBtn = new Border
+            {
+                CornerRadius = new CornerRadius(7),
+                Background = Brushes.Transparent,
+                Padding = new Thickness(6, 5, 8, 5),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = Cursors.Hand
+            };
+            TextBlock webLinkTxt = new TextBlock
+            {
+                Text = "前往官方发布页 ↗",
+                FontSize = 11.0,
+                Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)))
+            };
+            _updWebLinkBtn.Child = webLinkTxt;
+            _updWebLinkBtn.MouseEnter += delegate
+            {
+                _updWebLinkBtn.Background = BrSoftGrey;
+                webLinkTxt.Foreground = BrInkPrimary;
+            };
+            _updWebLinkBtn.MouseLeave += delegate
+            {
+                _updWebLinkBtn.Background = Brushes.Transparent;
+                webLinkTxt.Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)));
+            };
+            _updWebLinkBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                string url = (_pendingUpdateInfo != null && !string.IsNullOrEmpty(_pendingUpdateInfo.WebUrl))
+                    ? _pendingUpdateInfo.WebUrl
+                    : AutoUpdater.ProductAnchorUrl;
+                try { Process.Start(url); } catch { }
+            };
+            Grid.SetColumn(_updWebLinkBtn, 0);
+            footRow.Children.Add(_updWebLinkBtn);
+
+            StackPanel rightBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+
+            _updLaterBtn = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = Freeze(new SolidColorBrush(Color.FromRgb(0xF4, 0xF5, 0xF7))),
+                BorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xE4, 0xE6, 0xEB))),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(15, 6.5, 15, 6.5),
+                Margin = new Thickness(0, 0, 8, 0),
+                Cursor = Cursors.Hand
+            };
+            TextBlock laterTxt = new TextBlock
+            {
+                Text = "稍后再说",
+                FontSize = 11.4,
+                Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x4B, 0x55, 0x63))),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _updLaterBtn.Child = laterTxt;
+            _updLaterBtn.MouseEnter += delegate
+            {
+                _updLaterBtn.Background = Freeze(new SolidColorBrush(Color.FromRgb(0xEA, 0xEC, 0xF0)));
+                laterTxt.Foreground = BrInkPrimary;
+            };
+            _updLaterBtn.MouseLeave += delegate
+            {
+                _updLaterBtn.Background = Freeze(new SolidColorBrush(Color.FromRgb(0xF4, 0xF5, 0xF7)));
+                laterTxt.Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x4B, 0x55, 0x63)));
+            };
+            _updLaterBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                if (!_isUpdatingSelf)
+                    HideUpdateModal();
+            };
+            rightBtns.Children.Add(_updLaterBtn);
+
+            _updConfirmBtn = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = BrDarkCard,
+                Padding = new Thickness(18, 6.5, 18, 6.5),
+                Cursor = Cursors.Hand
+            };
+            _updConfirmTxt = new TextBlock
+            {
+                Text = "立即一键升级",
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Brushes.White,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _updConfirmBtn.Child = _updConfirmTxt;
+            _updConfirmBtn.MouseEnter += delegate
+            {
+                if (!_isUpdatingSelf)
+                    _updConfirmBtn.Background = BrDarkCardHover;
+            };
+            _updConfirmBtn.MouseLeave += delegate
+            {
+                if (!_isUpdatingSelf)
+                    _updConfirmBtn.Background = BrDarkCard;
+            };
+            _updConfirmBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                BeginSelfUpdateFromModal();
+            };
+            rightBtns.Children.Add(_updConfirmBtn);
+
+            Grid.SetColumn(rightBtns, 1);
+            footRow.Children.Add(rightBtns);
+            root.Children.Add(footRow);
+
+            card.Child = root;
+            backdrop.Child = card;
+            return backdrop;
+        }
+
+        private void HideUpdateModal()
+        {
+            if (_updateModalOverlay != null)
+                _updateModalOverlay.Visibility = Visibility.Collapsed;
+        }
+
+        public bool IsUpdateModalVisibleForTest()
+        {
+            return _updateModalOverlay != null && _updateModalOverlay.Visibility == Visibility.Visible;
+        }
+
+        public int GetUpdateModalChangelogCountForTest()
+        {
+            return _updChangelogHost != null ? _updChangelogHost.Children.Count : 0;
+        }
+
+        public void ShowUpdateModalForTest(UpdateManifestInfo info)
+        {
+            PromptAndExecuteSelfUpdate(info);
+        }
+
+        public void DismissUpdateModalForTest()
+        {
+            HideUpdateModal();
+        }
+
         private void StartBackgroundUpdateProbeAsync(bool manualTriggered, Action<bool> onDone = null)
         {
             if (!manualTriggered && !AutoUpdater.IsAutoCheckEnabled())
@@ -9622,9 +9995,9 @@ namespace SwiftClean
             Task.Run(delegate
             {
                 if (!manualTriggered)
-                    System.Threading.Thread.Sleep(1600);
+                    System.Threading.Thread.Sleep(800);
 
-                UpdateManifestInfo found = AutoUpdater.CheckForUpdate(null, manualTriggered ? 4500 : 2800);
+                UpdateManifestInfo found = AutoUpdater.CheckForUpdate(null, manualTriggered ? 5500 : 5000);
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     if (found != null)
@@ -9632,12 +10005,18 @@ namespace SwiftClean
                         _pendingUpdateInfo = found;
                         if (_btnTopUpdatePill != null && _txtTopUpdatePill != null)
                         {
-                            _txtTopUpdatePill.Text = "↑ 发现 v" + found.LatestVersion + " · 点击 1 秒升级";
+                            _txtTopUpdatePill.Text = "● 新版 v" + found.LatestVersion;
                             _btnTopUpdatePill.Visibility = Visibility.Visible;
                         }
                         if (onDone != null) onDone(true);
-                        if (manualTriggered)
+
+                        bool shouldAutoPop = !manualTriggered &&
+                            !string.Equals(_autoPromptedVersionInSession, found.LatestVersion, StringComparison.OrdinalIgnoreCase);
+                        if (manualTriggered || shouldAutoPop)
+                        {
+                            _autoPromptedVersionInSession = found.LatestVersion ?? "";
                             PromptAndExecuteSelfUpdate(found);
+                        }
                     }
                     else
                     {
@@ -9656,98 +10035,133 @@ namespace SwiftClean
 
         private void PromptAndExecuteSelfUpdate(UpdateManifestInfo info)
         {
-            if (info == null || _isUpdatingSelf) return;
+            if (info == null || _isUpdatingSelf || _updateModalOverlay == null) return;
+            _pendingUpdateInfo = info;
 
-            List<KeyValuePair<string, string>> upMeta = new List<KeyValuePair<string, string>>();
-            upMeta.Add(new KeyValuePair<string, string>("新版本", string.Format("v{0}（当前 v{1}）", info.LatestVersion, AutoUpdater.CurrentAppVersion)));
-            if (!string.IsNullOrEmpty(info.PublishedAt))
-                upMeta.Add(new KeyValuePair<string, string>("发布日", info.PublishedAt));
+            // 自动收起底层说明/手册浮层，杜绝双层弹窗叠压造成视觉杂乱
+            HideClickDetailCard();
+            if (_aboutModalOverlay != null && _aboutModalOverlay.Visibility == Visibility.Visible)
+                ShowAboutModal(false);
+            if (_manualModalOverlay != null && _manualModalOverlay.Visibility == Visibility.Visible)
+                ShowManualModal(false);
 
-            string summaryLine = "是否立即下载并通过 RSA-2048 验签执行单文件免安装热升级？";
-            if (info.Changelog != null && info.Changelog.Count > 0)
+            _updVerBadgeTxt.Text = "v" + info.LatestVersion;
+            string sizeLabel = info.SizeBytes > 0 ? string.Format("  ·  {0:F0} KB 单文件", info.SizeBytes / 1024.0) : "  ·  单文件免安装";
+            string pubLabel = !string.IsNullOrEmpty(info.PublishedAt) ? ("  ·  " + info.PublishedAt) : "";
+            _updSubMetaTxt.Text = string.Format("当前版本 v{0}{1}{2}", AutoUpdater.CurrentAppVersion, pubLabel, sizeLabel);
+
+            _updChangelogHost.Children.Clear();
+            List<string> items = (info.Changelog != null && info.Changelog.Count > 0)
+                ? info.Changelog
+                : new List<string> { string.IsNullOrEmpty(info.Summary) ? "常规性能优化与清理白名单规则库同步更新" : info.Summary };
+
+            int take = Math.Min(4, items.Count);
+            for (int i = 0; i < take; i++)
             {
-                System.Text.StringBuilder sb = new System.Text.StringBuilder();
-                int take = Math.Min(3, info.Changelog.Count);
-                for (int i = 0; i < take; i++)
+                Grid row = new Grid { Margin = new Thickness(0, i == 0 ? 0 : 6, 0, 0) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                TextBlock dot = new TextBlock
                 {
-                    if (i > 0) sb.Append("；");
-                    sb.Append(info.Changelog[i]);
-                }
-                upMeta.Add(new KeyValuePair<string, string>("更新项", sb.ToString()));
+                    Text = "•",
+                    FontSize = 12.0,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81))),
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(0, -0.5, 0, 0)
+                };
+                Grid.SetColumn(dot, 0);
+                row.Children.Add(dot);
+
+                TextBlock body = new TextBlock
+                {
+                    Text = items[i],
+                    FontSize = 11.4,
+                    Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x3F, 0x3F, 0x46))),
+                    TextWrapping = TextWrapping.Wrap,
+                    LineHeight = 17.8
+                };
+                Grid.SetColumn(body, 1);
+                row.Children.Add(body);
+                _updChangelogHost.Children.Add(row);
             }
 
-            ShowSwiftDialog(
-                "发现新版本",
-                false,
-                "升级至 SwiftClean v" + info.LatestVersion,
-                summaryLine,
-                upMeta,
-                "通过 RSA-2048 签名与 SHA-256 校验后秒级替换重启，零残留无需安装向导。",
-                "立即升级",
-                "稍后再说",
-                "前往官网查看",
-                delegate(int choice)
+            _updLiveBanner.Background = Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0xFA, 0xFC)));
+            _updLiveBanner.BorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xEA, 0xEC, 0xF0)));
+            _updLiveBannerTxt.Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)));
+            _updLiveBannerTxt.Text = "✓ RSA-2048 官方签名与 SHA-256 校验 · 秒级原地热替换（保留白名单与隔离仓记录）";
+
+            _updLaterBtn.Visibility = Visibility.Visible;
+            _updConfirmBtn.Background = BrDarkCard;
+            _updConfirmBtn.Opacity = 1.0;
+            _updConfirmBtn.Cursor = Cursors.Hand;
+            _updConfirmTxt.Text = "立即一键升级";
+
+            _updateModalOverlay.Visibility = Visibility.Visible;
+        }
+
+        private void BeginSelfUpdateFromModal()
+        {
+            UpdateManifestInfo info = _pendingUpdateInfo;
+            if (info == null || _isUpdatingSelf) return;
+
+            _isUpdatingSelf = true;
+            _updLaterBtn.Visibility = Visibility.Collapsed;
+            _updConfirmBtn.Background = Freeze(new SolidColorBrush(Color.FromRgb(0x3F, 0x3F, 0x46)));
+            _updConfirmBtn.Opacity = 0.88;
+            _updConfirmBtn.Cursor = Cursors.Wait;
+            _updConfirmTxt.Text = "正在安全下载与验签...";
+
+            _updLiveBanner.Background = Freeze(new SolidColorBrush(Color.FromRgb(0xEC, 0xFD, 0xF5)));
+            _updLiveBanner.BorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xA7, 0xF3, 0xD0)));
+            _updLiveBannerTxt.Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x06, 0x5F, 0x46)));
+            _updLiveBannerTxt.Text = "正在从高速节点获取 v" + info.LatestVersion + " 单文件并校验作者 RSA-2048 数字签名，完成后将自动重启...";
+
+            if (_txtTopUpdatePill != null)
+                _txtTopUpdatePill.Text = "● 升级中 v" + info.LatestVersion;
+
+            string currentExePath = System.Reflection.Assembly.GetExecutingAssembly().Location;
+            Task.Run(delegate
+            {
+                string err;
+                bool ok = AutoUpdater.DownloadVerifyAndStageUpdate(info, currentExePath, true, out err);
+                Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    if (choice == 2)
+                    _isUpdatingSelf = false;
+                    if (!ok)
                     {
-                        try { Process.Start(!string.IsNullOrEmpty(info.WebUrl) ? info.WebUrl : AutoUpdater.ProductAnchorUrl); } catch { }
+                        if (_txtTopUpdatePill != null)
+                            _txtTopUpdatePill.Text = "● 新版 v" + info.LatestVersion;
+
+                        _updLiveBanner.Background = Freeze(new SolidColorBrush(Color.FromRgb(0xFE, 0xF2, 0xF2)));
+                        _updLiveBanner.BorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xFE, 0xCA, 0xCA)));
+                        _updLiveBannerTxt.Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0xB9, 0x1C, 0x1C)));
+                        _updLiveBannerTxt.Text = "升级暂未完成：" + err + "（也可点击左下角直接前往官方发布页下载）";
+
+                        _updLaterBtn.Visibility = Visibility.Visible;
+                        _updConfirmBtn.Background = BrDarkCard;
+                        _updConfirmBtn.Opacity = 1.0;
+                        _updConfirmBtn.Cursor = Cursors.Hand;
+                        _updConfirmTxt.Text = "重试一键升级";
                         return;
                     }
-                    if (choice != 1)
-                        return;
 
-                    _isUpdatingSelf = true;
-                    if (_txtTopUpdatePill != null)
-                        _txtTopUpdatePill.Text = "正在安全下载校验 v" + info.LatestVersion + " ...";
-
-                    string currentExePath = System.Reflection.Assembly.GetExecutingAssembly().Location;
-                    Task.Run(delegate
+                    // 升级包已通过 RSA-2048 + SHA-256 核验并就位：先释放单实例互斥锁，再拉起新版进程并退出当前窗口
+                    Program.ReleaseSingleInstanceMutex();
+                    try
                     {
-                        string err;
-                        bool ok = AutoUpdater.DownloadVerifyAndStageUpdate(info, currentExePath, true, out err);
-                        Dispatcher.BeginInvoke(new Action(delegate
+                        Process.Start(new ProcessStartInfo
                         {
-                            _isUpdatingSelf = false;
-                            if (!ok)
-                            {
-                                if (_txtTopUpdatePill != null)
-                                    _txtTopUpdatePill.Text = "↑ 发现 v" + info.LatestVersion + " · 点击重试";
-                                ShowSwiftDialog(
-                                    "热升级提示",
-                                    true,
-                                    "在线热升级未完成",
-                                    err,
-                                    null,
-                                    "您可直接在浏览器打开官网手动获取最新单文件版本。",
-                                    "打开官网",
-                                    "关闭",
-                                    null,
-                                    delegate(int webChoice)
-                                    {
-                                        if (webChoice == 1)
-                                        {
-                                            try { Process.Start(!string.IsNullOrEmpty(info.WebUrl) ? info.WebUrl : AutoUpdater.ProductAnchorUrl); } catch { }
-                                        }
-                                    });
-                                return;
-                            }
-
-                            // 升级包已通过 RSA-2048 + SHA-256 核验并就位：先释放单实例互斥锁，再拉起新版进程并退出当前窗口
-                            Program.ReleaseSingleInstanceMutex();
-                            try
-                            {
-                                Process.Start(new ProcessStartInfo
-                                {
-                                    FileName = currentExePath,
-                                    WorkingDirectory = System.IO.Path.GetDirectoryName(currentExePath) ?? "",
-                                    UseShellExecute = true
-                                });
-                            }
-                            catch { }
-                            Close();
-                        }));
-                    });
-                });
+                            FileName = currentExePath,
+                            WorkingDirectory = System.IO.Path.GetDirectoryName(currentExePath) ?? "",
+                            UseShellExecute = true
+                        });
+                    }
+                    catch { }
+                    Close();
+                }));
+            });
         }
 
         private Border BuildAboutModalOverlay()
@@ -9894,7 +10308,7 @@ namespace SwiftClean
             StackPanel verLine = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
             verLine.Children.Add(new TextBlock
             {
-                Text = "8.6.0",
+                Text = AutoUpdater.CurrentAppVersion,
                 FontSize = 12.2,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x3F, 0x3F, 0x46))),
@@ -10204,6 +10618,7 @@ namespace SwiftClean
             StackPanel verRows = new StackPanel();
             string[][] logs = new string[][]
             {
+                new string[] { "8.7.0", "上线启动后主动纸感版本升级卡片、多行完整更新亮点清单、行内验签进度条与翠绿顶栏升级胶囊", "2026-11-30" },
                 new string[] { "8.6.0", "上线非系统盘「空间深度分析」冷文件透视、左侧四象限全同步、旋转球再次点击即停及轻盈白名单免扰机制", "2026-11-30" },
                 new string[] { "8.5.0", "上线多源免代理联网版本探针、RSA-2048 签名验真、顶栏提示胶囊与单文件 1 秒无黑框自替换升级", "2026-11-29" },
                 new string[] { "8.4.0", "ToC 发行加固：单 C 盘防假清理自适应、后台零冻结释放引擎、单实例防重入锁与高分屏长路径清单", "2026-11-29" },
@@ -10528,6 +10943,29 @@ namespace SwiftClean
                         };
                     PromptStagnantRecycleItem(targetItem);
                 }
+            }
+            else if (statePreset == "update_modal")
+            {
+                SwitchNavPage("CLEAN");
+                UpdateManifestInfo demoUpd = new UpdateManifestInfo
+                {
+                    ProductId = "swiftclean",
+                    LatestVersion = "8.7.0",
+                    PublishedAt = "2026-11-30",
+                    SizeBytes = 794624,
+                    Changelog = new List<string>
+                    {
+                        "启动后自动弹出原生纸感版本升级卡片，配搭顶栏翠绿新版本提醒胶囊，彻底告别传统灰色系统弹窗",
+                        "新增顶栏 C: 系统盘清理 / D: 盘空间分析双盘同级切换，支持非系统盘冷文件只读透视与免扰白名单",
+                        "重塑左下角无边界四叶风车龙卷风动效粒子球（扫描/分析中点击即停）与行内安全验签热升级进度"
+                    }
+                };
+                if (_btnTopUpdatePill != null && _txtTopUpdatePill != null)
+                {
+                    _txtTopUpdatePill.Text = "● 新版 v8.7.0";
+                    _btnTopUpdatePill.Visibility = Visibility.Visible;
+                }
+                PromptAndExecuteSelfUpdate(demoUpd);
             }
 
             Size sz = new Size(Width, Height);

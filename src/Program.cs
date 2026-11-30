@@ -14,8 +14,8 @@ using System.Windows;
 [assembly: AssemblyCompany("达芬奇Vincent")]
 [assembly: AssemblyProduct("敏清 SwiftClean")]
 [assembly: AssemblyCopyright("Copyright © 2026 达芬奇Vincent. Permanent Freeware.")]
-[assembly: AssemblyVersion("8.6.0.0")]
-[assembly: AssemblyFileVersion("8.6.0.0")]
+[assembly: AssemblyVersion("8.7.0.0")]
+[assembly: AssemblyFileVersion("8.7.0.0")]
 
 namespace SwiftClean
 {
@@ -1944,6 +1944,33 @@ namespace SwiftClean
                     log,
                     shownOk && modalTitle == "移入系统回收站" && modalTitlePt <= 13.5 && cancelPreservedOk && noticeShown && noticeResolved,
                     string.Format("T65 v8.6 统一品牌极简模态弹窗（字号 {0:F1}px 精致克制）与非C盘回收站取消保护闭环验证", modalTitlePt),
+                    ref passed,
+                    ref failed);
+
+                // T66: v8.7 原生纸感版本升级卡片（多行亮点完整换行 + 防双层弹窗叠压 + 优雅收起闭环）
+                UpdateManifestInfo sampleUpd = new UpdateManifestInfo
+                {
+                    ProductId = "swiftclean",
+                    LatestVersion = "9.9.9",
+                    PublishedAt = "2026-11-30",
+                    SizeBytes = 794624,
+                    Changelog = new List<string>
+                    {
+                        "启动后自动弹出原生纸感版本升级卡片，配搭顶栏翠绿新版本提醒胶囊",
+                        "支持多行完整换行展示本次更新亮点，彻底告别老旧灰色系统弹窗与单行截断",
+                        "内置 RSA-2048 数字签名与 SHA-256 核验后原地秒级热替换"
+                    }
+                };
+                uiTestWin.ShowUpdateModalForTest(sampleUpd);
+                bool updVisible = uiTestWin.IsUpdateModalVisibleForTest();
+                int updLines = uiTestWin.GetUpdateModalChangelogCountForTest();
+                uiTestWin.DismissUpdateModalForTest();
+                bool updDismissed = !uiTestWin.IsUpdateModalVisibleForTest();
+
+                RecordAssert(
+                    log,
+                    updVisible && updLines == 3 && updDismissed,
+                    string.Format("T66 v8.7 原生纸感版本升级卡片（完整渲染 {0} 条多行更新亮点 + 无双层叠压）闭环验证", updLines),
                     ref passed,
                     ref failed);
             }

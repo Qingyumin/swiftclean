@@ -29,7 +29,7 @@ namespace SwiftClean
 
     public static class AutoUpdater
     {
-        public const string CurrentAppVersion = "8.6.0";
+        public const string CurrentAppVersion = "8.7.0";
         public const string StudioPortalUrl = "https://qingyumin.github.io/swiftclean/";
         public const string ProductAnchorUrl = "https://qingyumin.github.io/swiftclean/";
 
