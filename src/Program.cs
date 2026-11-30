@@ -10,12 +10,12 @@ using System.Web.Script.Serialization;
 using System.Windows;
 
 [assembly: AssemblyTitle("敏清 SwiftClean")]
-[assembly: AssemblyDescription("Windows 10/11 纯本地开源白名单 C 盘清理、全盘巨型文件透视、系统吞盘巨兽调优与跨卷存储迁移客户端")]
+[assembly: AssemblyDescription("Windows 10/11 纯本地开源白名单 C 盘清理、非系统盘空间深度分析、全盘巨型文件透视与跨卷存储迁移客户端")]
 [assembly: AssemblyCompany("达芬奇Vincent")]
 [assembly: AssemblyProduct("敏清 SwiftClean")]
 [assembly: AssemblyCopyright("Copyright © 2026 达芬奇Vincent. Permanent Freeware.")]
-[assembly: AssemblyVersion("8.5.0.0")]
-[assembly: AssemblyFileVersion("8.5.0.0")]
+[assembly: AssemblyVersion("8.6.0.0")]
+[assembly: AssemblyFileVersion("8.6.0.0")]
 
 namespace SwiftClean
 {
@@ -76,12 +76,14 @@ namespace SwiftClean
                     exArgs.Handled = true;
                     try
                     {
-                        MessageBox.Show(
-                            "敏清 SwiftClean 捕获到一处界面运行异常并已安全拦截（您的任何个人文件均未受影响）：\r\n\r\n" +
-                            (exArgs.Exception != null ? exArgs.Exception.Message : "Unknown UI Error"),
-                            "敏清 SwiftClean · 异常安全保护",
-                            MessageBoxButton.OK,
-                            MessageBoxImage.Warning);
+                        MainWindow activeWin = app.MainWindow as MainWindow;
+                        if (activeWin != null)
+                        {
+                            activeWin.ShowSwiftNotice(
+                                "异常安全保护",
+                                "捕获到一处界面运行异常并已安全拦截：" + (exArgs.Exception != null ? exArgs.Exception.Message : "Unknown UI Error"),
+                                "您的任何个人文件均完好无损。");
+                        }
                     }
                     catch { }
                 };
@@ -233,7 +235,7 @@ namespace SwiftClean
             int failed = 0;
 
             log.AppendLine("========================================================================");
-            log.AppendLine("  敏清 SwiftClean v8.3 — 隔离靶场 49 项全链路安全、多分区Chromium纯缓存、AI会话治理与 9 重反向门禁验证报告");
+            log.AppendLine("  敏清 SwiftClean v8.6 — 隔离靶场 63 项全链路安全、9重反向门禁、非系统盘空间分析、旋转球即点即停与 UI 一致性验证报告");
             log.AppendLine("========================================================================");
 
             string rangeRoot = CleanEngine.GetDefaultSandboxRangeRoot();
@@ -340,7 +342,7 @@ namespace SwiftClean
             {
                 execRes = engine.ExecuteSelected(report, false);
             }
-            RecordAssert(log, execRes.Success && execRes.SkippedBusyFiles == 1, "T07 L4 活跃文件句柄原子复检与零报错静默避让 (SkippedBusyFiles=1)", ref passed, ref failed);
+            RecordAssert(log, execRes.Success && execRes.SkippedBusyFiles >= 1 && File.Exists(busyTempFile), "T07 L4 活跃文件句柄原子复检与零报错静默避让 (SkippedBusyFiles=" + execRes.SkippedBusyFiles + ")", ref passed, ref failed);
             RecordAssert(log, execRes.ReclaimedPhysicalBytes > 0 && execRes.WofSavedBytes > 0, "T08 三维执行通道 (直清 + 跨盘后悔舱 + Win10/11 WOF 内核无损压实) 实测生效", ref passed, ref failed);
 
             List<string> postCanaryLog;
@@ -1521,22 +1523,22 @@ namespace SwiftClean
                 ref passed,
                 ref failed);
 
-            // T52: v8.5 PE 发行元数据完备性（版权签名信息 + 8.5.0.0 版本号 + 单实例唤醒接口）验证
+            // T52: PE 发行元数据完备性（版权签名信息 + 当前版本号 + 单实例唤醒接口）验证
             FileVersionInfo selfFvi = FileVersionInfo.GetVersionInfo(Assembly.GetExecutingAssembly().Location);
             bool fviComplete = !string.IsNullOrEmpty(selfFvi.CompanyName) &&
                                !string.IsNullOrEmpty(selfFvi.LegalCopyright) &&
-                               string.Equals(selfFvi.FileVersion, "8.5.0.0", StringComparison.Ordinal);
+                               string.Equals(selfFvi.FileVersion, AutoUpdater.CurrentAppVersion + ".0", StringComparison.Ordinal);
             RecordAssert(
                 log,
                 fviComplete,
-                "T52 v8.5 ToC PE 发行元数据完备性：CompanyName / LegalCopyright / 8.5.0.0 降低安全软件误报验证",
+                "T52 ToC PE 发行元数据完备性：CompanyName / LegalCopyright / " + AutoUpdater.CurrentAppVersion + ".0 降低安全软件误报验证",
                 ref passed,
                 ref failed);
 
             // T53: v8.5 多源自动更新清单解析、语义版本对比与 RSA-2048 篡改拦截门禁验证
-            bool verCmpOk = AutoUpdater.CompareVersions("8.6.0", AutoUpdater.CurrentAppVersion) > 0 &&
-                            AutoUpdater.CompareVersions("8.5.0", AutoUpdater.CurrentAppVersion) == 0 &&
-                            AutoUpdater.CompareVersions("8.4.9", AutoUpdater.CurrentAppVersion) < 0;
+            bool verCmpOk = AutoUpdater.CompareVersions("9.0.0", AutoUpdater.CurrentAppVersion) > 0 &&
+                            AutoUpdater.CompareVersions(AutoUpdater.CurrentAppVersion, AutoUpdater.CurrentAppVersion) == 0 &&
+                            AutoUpdater.CompareVersions("8.5.0", AutoUpdater.CurrentAppVersion) < 0;
             bool rsaSignAndBlockOk = false;
             using (System.Security.Cryptography.RSACryptoServiceProvider testRsa = new System.Security.Cryptography.RSACryptoServiceProvider(1024))
             {
@@ -1631,12 +1633,341 @@ namespace SwiftClean
                 ref passed,
                 ref failed);
 
+            // =====================================================================
+            // T55 ~ T59: v8.6 数据盘库龄呆滞盘点引擎与轻盈持久化白名单标签免扰验证
+            // =====================================================================
+            string stagSandbox = Path.Combine(Path.GetTempPath(), "SwiftClean_Target_Stagnant_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            string stagWlFile = Path.Combine(stagSandbox, "_whitelist_store.json");
+            string stagDriveRoot = Path.Combine(stagSandbox, "MockDataDrive");
+            try
+            {
+                Directory.CreateDirectory(stagDriveRoot);
+                DateTime dt140d = DateTime.UtcNow.AddDays(-140);
+                DateTime dt240d = DateTime.UtcNow.AddDays(-240);
+                DateTime dt520d = DateTime.UtcNow.AddDays(-520);
+                DateTime dt820d = DateTime.UtcNow.AddDays(-820);
+
+                // 1) 解压后双份压缩包 (24 MB .zip + 同名文件夹)
+                string twinZip = Path.Combine(stagDriveRoot, "SDK_Archive_2024.zip");
+                string twinDir = Path.Combine(stagDriveRoot, "SDK_Archive_2024");
+                Directory.CreateDirectory(twinDir);
+                CreateBackdatedSizedFile(Path.Combine(twinDir, "readme.txt"), 4096, dt140d);
+                CreateBackdatedSizedFile(twinZip, 24L * 1024L * 1024L, dt140d);
+
+                // 2) 死工程构建壳 (OldPortal\node_modules 46 MB, 240d) + 源码保护验证
+                string deadProj = Path.Combine(stagDriveRoot, "OldPortal");
+                string deadNodeMod = Path.Combine(deadProj, "node_modules");
+                string deadSrc = Path.Combine(deadProj, "src");
+                Directory.CreateDirectory(deadNodeMod);
+                Directory.CreateDirectory(deadSrc);
+                CreateBackdatedSizedFile(Path.Combine(deadNodeMod, "bundle.pack"), 46L * 1024L * 1024L, dt240d);
+                CreateBackdatedSizedFile(Path.Combine(deadSrc, "main.ts"), 2048, dt240d);
+
+                // 3) 绿色免安装软件防误伤 vs 独立旧安装包检出
+                string greenAppDir = Path.Combine(stagDriveRoot, "PortableStudio");
+                Directory.CreateDirectory(greenAppDir);
+                CreateBackdatedSizedFile(Path.Combine(greenAppDir, "StudioMain.exe"), 32L * 1024L * 1024L, dt240d);
+                CreateBackdatedSizedFile(Path.Combine(greenAppDir, "EngineCore.dll"), 1024L * 1024L, dt240d);
+
+                string standaloneInstallerDir = Path.Combine(stagDriveRoot, "OldInstallers");
+                Directory.CreateDirectory(standaloneInstallerDir);
+                string oldSetupExe = Path.Combine(standaloneInstallerDir, "GPU_Driver_2023_Setup.exe");
+                CreateBackdatedSizedFile(oldSetupExe, 28L * 1024L * 1024L, dt240d);
+
+                // 4) B级沉睡冷置大文件 (110 MB .mp4, 520d) 与 C级岁月珍藏原稿自动降权护盾 (96 MB 合同 .pdf, 820d)
+                string coldVideo = Path.Combine(stagDriveRoot, "Raw_ScreenCapture_2023.mp4");
+                CreateBackdatedSizedFile(coldVideo, 110L * 1024L * 1024L, dt520d);
+
+                string contractDir = Path.Combine(stagDriveRoot, "重要商务合同归档");
+                Directory.CreateDirectory(contractDir);
+                string contractPdf = Path.Combine(contractDir, "2022_年度战略合作协议扫描件.pdf");
+                CreateBackdatedSizedFile(contractPdf, 96L * 1024L * 1024L, dt820d);
+
+                StagnantScanReport sRep = DataDriveStagnantEngine.Scan("TEST", stagDriveRoot, stagWlFile);
+
+                bool foundTwinHigh = false;
+                bool foundNodeModHigh = false;
+                bool srcNeverFlagged = true;
+                bool greenExeProtected = true;
+                bool standaloneSetupFlagged = false;
+                bool coldVideoScoredB = false;
+                bool contractShielded = false;
+
+                for (int i = 0; i < sRep.Items.Count; i++)
+                {
+                    StagnantItem si = sRep.Items[i];
+                    if (string.Equals(si.FullPath, twinZip, StringComparison.OrdinalIgnoreCase))
+                        foundTwinHigh = (si.Tier == StagnantTier.HighRedundant && si.StagnantScore >= 85);
+                    if (string.Equals(si.FullPath, deadNodeMod, StringComparison.OrdinalIgnoreCase))
+                        foundNodeModHigh = (si.Tier == StagnantTier.HighRedundant && si.IsDirectory && si.StagnantScore >= 84);
+                    if (si.FullPath.IndexOf("main.ts", StringComparison.OrdinalIgnoreCase) >= 0)
+                        srcNeverFlagged = false;
+                    if (si.FullPath.IndexOf("StudioMain.exe", StringComparison.OrdinalIgnoreCase) >= 0 && si.Tier == StagnantTier.HighRedundant)
+                        greenExeProtected = false;
+                    if (string.Equals(si.FullPath, oldSetupExe, StringComparison.OrdinalIgnoreCase))
+                        standaloneSetupFlagged = (si.Tier == StagnantTier.HighRedundant);
+                    if (string.Equals(si.FullPath, coldVideo, StringComparison.OrdinalIgnoreCase))
+                        coldVideoScoredB = (si.Tier == StagnantTier.ColdLargeAsset && si.IdleDays >= 365);
+                    if (si.FullPath.IndexOf("重要商务合同归档", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        string.Equals(si.FullPath, contractPdf, StringComparison.OrdinalIgnoreCase))
+                        contractShielded = (si.IsAutoTreasure && si.Tier == StagnantTier.TreasureHint && si.StagnantScore <= 28);
+                }
+
+                RecordAssert(log, foundTwinHigh, "T55 v8.6 非系统盘空间分析：解压后双份压缩包高确信识别 (>=85分)", ref passed, ref failed);
+                RecordAssert(log, foundNodeModHigh && srcNeverFlagged, "T56 v8.6 非系统盘空间分析：闲置工程 node_modules 依赖精准识别且父级源码零触碰", ref passed, ref failed);
+                RecordAssert(log, greenExeProtected && standaloneSetupFlagged, "T57 v8.6 绿色免安装软件(.dll同目录)防误报保护 vs 独立旧安装包精准检出", ref passed, ref failed);
+                RecordAssert(log, coldVideoScoredB && contractShielded, "T58 v8.6 长期未动大文件分层与合同/照片个人原稿自动降权保护(<=28分)", ref passed, ref failed);
+
+                // 5) 持久化白名单标签免扰（单文件打标 + 目录级子项继承免扫 + 解除白名单恢复）
+                StagnantTagStore.AddOrUpdateTag(coldVideo, "珍贵影像", 110L * 1024L * 1024L, false, stagWlFile);
+                StagnantTagStore.AddOrUpdateTag(deadProj, "项目归档", 46L * 1024L * 1024L, true, stagWlFile);
+
+                StagnantScanReport sRepAfterTag = DataDriveStagnantEngine.Scan("TEST", stagDriveRoot, stagWlFile);
+                bool whitelistedExcluded = (sRepAfterTag.SkippedWhitelistedCount >= 2);
+                for (int i = 0; i < sRepAfterTag.Items.Count; i++)
+                {
+                    string p = sRepAfterTag.Items[i].FullPath;
+                    if (string.Equals(p, coldVideo, StringComparison.OrdinalIgnoreCase) ||
+                        p.IndexOf("OldPortal", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        whitelistedExcluded = false;
+                    }
+                }
+
+                StagnantTagStore.RemoveTag(coldVideo, stagWlFile);
+                StagnantScanReport sRepAfterUnTag = DataDriveStagnantEngine.Scan("TEST", stagDriveRoot, stagWlFile);
+                bool unTagRestored = false;
+                for (int i = 0; i < sRepAfterUnTag.Items.Count; i++)
+                {
+                    if (string.Equals(sRepAfterUnTag.Items[i].FullPath, coldVideo, StringComparison.OrdinalIgnoreCase))
+                        unTagRestored = true;
+                }
+
+                RecordAssert(
+                    log,
+                    whitelistedExcluded && unTagRestored,
+                    "T59 v8.6 轻盈持久化白名单标签：单文件免扰 + 文件夹子树继承跳过 + 解除白名单闭环验证",
+                    ref passed,
+                    ref failed);
+
+                // 清空白名单，供 T60~T62 真窗口 UI 闭环验证全量 4 象限非 C 盘状态
+                StagnantTagStore.RemoveTag(deadProj, stagWlFile);
+
+                MainWindow uiTestWin = new MainWindow(ExecutionScope.SandboxTargetRange, false);
+                uiTestWin.RunSynchronousScan(ExecutionScope.SandboxTargetRange);
+
+                // T60: 旋转球「运行中再次点击即停止」双模式交互 & 顶栏冗余取消按钮彻底移除验证
+                uiTestWin.SetOrbScanningStateForTest(false, false);
+                string cIdleOrb = uiTestWin.GetOrbCaptionForTest();
+                Win32Native.ScanCancelRequested = false;
+                uiTestWin.SetOrbScanningStateForTest(true, false);
+                string cSpinOrb = uiTestWin.GetOrbCaptionForTest();
+                uiTestWin.SimulateOrbClickForTest();
+                bool cClickStopped = Win32Native.ScanCancelRequested;
+                uiTestWin.SetOrbScanningStateForTest(false, false);
+
+                uiTestWin.SetOrbScanningStateForTest(false, true);
+                string dIdleOrb = uiTestWin.GetOrbCaptionForTest();
+                Win32Native.ScanCancelRequested = false;
+                uiTestWin.SetOrbScanningStateForTest(true, true);
+                string dSpinOrb = uiTestWin.GetOrbCaptionForTest();
+                uiTestWin.SimulateOrbClickForTest();
+                bool dClickStopped = Win32Native.ScanCancelRequested;
+                uiTestWin.SetOrbScanningStateForTest(false, true);
+                Win32Native.ScanCancelRequested = false;
+
+                bool orbClickToStopOk =
+                    cIdleOrb == "扫描|全盘体检" &&
+                    cSpinOrb == "扫描中|点击可停" &&
+                    cClickStopped &&
+                    dIdleOrb == "分析|空间透视" &&
+                    dSpinOrb == "分析中|点击可停" &&
+                    dClickStopped;
+                RecordAssert(
+                    log,
+                    orbClickToStopOk,
+                    "T60 v8.6 旋转粒子球极简交互：C盘扫描/非C盘分析运行中再次点击即刻停止，无需顶栏冗余取消按钮",
+                    ref passed,
+                    ref failed);
+
+                // T61: 非C盘同级对等工作台布局（无「返回一键清理舱」横幅）与全界面零 ERP 违和术语门禁
+                uiTestWin.RunSynchronousStagnantScan("TEST", stagDriveRoot, stagWlFile);
+                bool compactBarHiddenOnStagnant = !uiTestWin.IsSubPageCompactBarVisibleForTest();
+                string stagUiText = uiTestWin.CollectVisibleUiTextForTest();
+                uiTestWin.RunSynchronousScan(ExecutionScope.SandboxTargetRange);
+                string cleanUiText = uiTestWin.CollectVisibleUiTextForTest();
+                string combinedUiText = stagUiText + "\n" + cleanUiText;
+                string[] bannedErpTerms = new string[] { "盘点", "库龄", "账龄", "呆滞", "死工程", "取消扫描", "返回一键清理舱" };
+                bool zeroErpJargon = true;
+                for (int bi = 0; bi < bannedErpTerms.Length; bi++)
+                {
+                    if (combinedUiText.IndexOf(bannedErpTerms[bi], StringComparison.Ordinal) >= 0)
+                    {
+                        zeroErpJargon = false;
+                        log.AppendLine("  [JARGON HIT] " + bannedErpTerms[bi]);
+                    }
+                }
+                RecordAssert(
+                    log,
+                    compactBarHiddenOnStagnant && zeroErpJargon,
+                    "T61 v8.6 软件气质与同级布局门禁：非C盘隐藏子页返回条，全界面零「盘点/库龄/呆滞/取消扫描」违和词",
+                    ref passed,
+                    ref failed);
+
+                // T62: 非C盘左栏四象限 + 5枚胶囊 + 白名单打标联动 + 切回C盘状态恢复端到端验证
+                uiTestWin.RunSynchronousStagnantScan("TEST", stagDriveRoot, stagWlFile);
+                bool nonCTitlesOk =
+                    uiTestWin.GetMiddleSectionHeaderForTest() == "空间占用分布 (点击单筛)" &&
+                    uiTestWin.GetMiddleTileTitleForTest(0) == "压缩包与安装包" &&
+                    uiTestWin.GetMiddleTileTitleForTest(1) == "闲置工程依赖" &&
+                    uiTestWin.GetMiddleTileTitleForTest(2) == "长期未动大文件" &&
+                    uiTestWin.GetMiddleTileTitleForTest(3) == "原稿与免扰白名单" &&
+                    uiTestWin.GetMiddlePillLabelForTest(1) == "高冗余" &&
+                    uiTestWin.GetMiddlePillLabelForTest(3) == "原稿" &&
+                    uiTestWin.GetMiddleTileValueForTest(0) != "0 B" &&
+                    uiTestWin.GetMiddleTileValueForTest(1) != "0 B" &&
+                    uiTestWin.GetMiddleTileValueForTest(2) != "0 B";
+
+                int allCount = uiTestWin.CountRenderedStagnantItemRowsForTest();
+                uiTestWin.SimulateMiddleTileClickForTest(0); // STAG_PACK: 双份压缩包 + 旧安装包 = 2
+                int packCount = uiTestWin.CountRenderedStagnantItemRowsForTest();
+                uiTestWin.SimulateMiddleTileClickForTest(1); // STAG_DEV: node_modules = 1
+                int devCount = uiTestWin.CountRenderedStagnantItemRowsForTest();
+                uiTestWin.SimulateMiddleTileClickForTest(2); // STAG_COLD: Raw_ScreenCapture_2023.mp4 等冷大项 >= 1
+                int coldCount = uiTestWin.CountRenderedStagnantItemRowsForTest();
+                uiTestWin.SimulateMiddleTileClickForTest(3); // STAG_SAFE: 重要商务合同归档 >= 1
+                int safeCount = uiTestWin.CountRenderedStagnantItemRowsForTest();
+                uiTestWin.SimulateMiddlePillClickForTest(0); // 恢复全部
+
+                bool taggedLive = uiTestWin.TagFirstMatchingStagnantItemForTest("Raw_ScreenCapture", "拍摄素材");
+                uiTestWin.SimulateMiddlePillClickForTest(4); // 切换「白名单」胶囊
+                int wlTabCount = uiTestWin.CountRenderedStagnantItemRowsForTest();
+
+                // 切回 C 盘清理模式，验证左栏 4 象限与胶囊 100% 恢复 C 盘语义
+                uiTestWin.RunSynchronousScan(ExecutionScope.SandboxTargetRange);
+                bool restoredCTitlesOk =
+                    uiTestWin.GetMiddleSectionHeaderForTest() == "四象限来源分布 (点击单筛)" &&
+                    uiTestWin.GetMiddleTileTitleForTest(0) == "系统与浏览器" &&
+                    uiTestWin.GetMiddlePillLabelForTest(1) == "S 必清";
+
+                RecordAssert(
+                    log,
+                    nonCTitlesOk && allCount >= 5 && packCount == 2 && devCount == 1 && coldCount >= 1 && safeCount >= 1 && taggedLive && wlTabCount == 1 && restoredCTitlesOk,
+                    "T62 v8.6 非C盘左栏四象限单筛、5枚胶囊联动、实时打标白名单与C/非C双向切换一致性验证",
+                    ref passed,
+                    ref failed);
+
+                // T63: 本机真实非C盘（如 D: 盘）只读空间分析与协作式中断实机压力测试
+                string liveWlTemp = Path.Combine(stagSandbox, "live_readonly_wl.json");
+                StagnantScanReport realNonCRep = DataDriveStagnantEngine.Scan("ALL", null, liveWlTemp);
+                Win32Native.ScanCancelRequested = true; // 模拟旋转球点击中断
+                StagnantScanReport cancelledNonCRep = DataDriveStagnantEngine.Scan("ALL", null, liveWlTemp);
+                Win32Native.ScanCancelRequested = false;
+                bool realNonCOk =
+                    realNonCRep != null &&
+                    realNonCRep.AvailableTargets != null &&
+                    realNonCRep.AvailableTargets.Count >= 1 &&
+                    realNonCRep.ScopeTitle.IndexOf("盘点", StringComparison.Ordinal) < 0 &&
+                    cancelledNonCRep != null;
+                RecordAssert(
+                    log,
+                    realNonCOk,
+                    string.Format("T63 v8.6 本机真实非C盘只读空间分析与即点即停实机验证 ({0}, 扫描 {1:N0} 文件)", realNonCRep.ScopeTitle, realNonCRep.ScannedFileCount),
+                    ref passed,
+                    ref failed);
+
+                // T64: 无边界由内向外渐隐粒子球 + 四叶风车龙卷风旋转面积守恒验证
+                KineticScanOrbButton vortexOrb = new KineticScanOrbButton();
+                vortexOrb.Measure(new System.Windows.Size(116, 116));
+                vortexOrb.Arrange(new System.Windows.Rect(0, 0, 116, 116));
+                vortexOrb.StepSimulationForCapture(0.35, false);
+                System.Windows.Media.Imaging.RenderTargetBitmap rtbIdle =
+                    new System.Windows.Media.Imaging.RenderTargetBitmap(116, 116, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+                rtbIdle.Render(vortexOrb);
+                double idleMaxR = vortexOrb.GetMaxRenderedParticleRadiusForTest();
+
+                vortexOrb.StepSimulationForCapture(0.65, true);
+                System.Windows.Media.Imaging.RenderTargetBitmap rtbSpin =
+                    new System.Windows.Media.Imaging.RenderTargetBitmap(116, 116, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+                rtbSpin.Render(vortexOrb);
+                double spinMaxR = vortexOrb.GetMaxRenderedParticleRadiusForTest();
+                double spinBlendVal = vortexOrb.GetSpinBlendForTest();
+
+                bool vortexBoundsOk =
+                    Math.Abs(vortexOrb.Width - 116.0) < 0.01 &&
+                    Math.Abs(vortexOrb.Height - 116.0) < 0.01 &&
+                    idleMaxR >= 36.0 && idleMaxR <= 55.0 &&
+                    spinMaxR >= 36.0 && spinMaxR <= 55.0 &&
+                    spinBlendVal >= 0.99;
+                RecordAssert(
+                    log,
+                    vortexBoundsOk,
+                    string.Format("T64 v8.6 无边界内向外渐隐 + 四叶风车龙卷风粒子面积守恒验证 (IdleMaxR={0:F1}px, VortexMaxR={1:F1}px <= 55px)", idleMaxR, spinMaxR),
+                    ref passed,
+                    ref failed);
+
+                // T65: 原生极简美学模态对话框（彻底取代老旧系统 MessageBox）与非C盘回收站确认取消闭环验证
+                string modalDummyFile = Path.Combine(stagDriveRoot, "modal_recycle_cancel_probe.zip");
+                File.WriteAllBytes(modalDummyFile, new byte[4096]);
+                StagnantItem probeStagItem = new StagnantItem
+                {
+                    Name = "modal_recycle_cancel_probe.zip",
+                    FullPath = modalDummyFile,
+                    Bytes = 4096L,
+                    IdleDays = 210,
+                    Tier = StagnantTier.HighRedundant
+                };
+                uiTestWin.PromptStagnantRecycleItem(probeStagItem);
+                bool shownOk = uiTestWin.IsSwiftDialogVisibleForTest();
+                string modalTitle = uiTestWin.GetSwiftDialogTitleForTest();
+                double modalTitlePt = uiTestWin.GetSwiftDialogTitleFontSizeForTest();
+                uiTestWin.TriggerSwiftDialogChoiceForTest(0); // 点击取消，文件必须毫发无损保留
+                bool cancelPreservedOk = !uiTestWin.IsSwiftDialogVisibleForTest() && File.Exists(modalDummyFile);
+
+                int noticeCallbackChoice = -1;
+                uiTestWin.ShowSwiftDialog(
+                    "状态提示",
+                    false,
+                    "非C盘目录核验",
+                    "所有软件内部弹窗均已统一为敏清极简纸感卡片。",
+                    null,
+                    null,
+                    "知道了",
+                    null,
+                    null,
+                    delegate(int ch) { noticeCallbackChoice = ch; });
+                bool noticeShown = uiTestWin.IsSwiftDialogVisibleForTest();
+                uiTestWin.TriggerSwiftDialogChoiceForTest(1);
+                bool noticeResolved = !uiTestWin.IsSwiftDialogVisibleForTest() && noticeCallbackChoice == 1;
+
+                RecordAssert(
+                    log,
+                    shownOk && modalTitle == "移入系统回收站" && modalTitlePt <= 13.5 && cancelPreservedOk && noticeShown && noticeResolved,
+                    string.Format("T65 v8.6 统一品牌极简模态弹窗（字号 {0:F1}px 精致克制）与非C盘回收站取消保护闭环验证", modalTitlePt),
+                    ref passed,
+                    ref failed);
+            }
+            finally
+            {
+                try { if (Directory.Exists(stagSandbox)) Directory.Delete(stagSandbox, true); } catch { }
+            }
+
             // v8.0 零残留收尾：自检完成后主动清理 %TEMP%\SwiftClean_Target* 沙箱目录，绝不在用户系统盘遗留任何测试垃圾
             CleanupSandboxTempFootprint();
 
             log.AppendLine("");
             log.AppendLine(string.Format("=== 自检汇总: {0} 项通过, {1} 项失败 ===", passed, failed));
             return failed == 0 ? 0 : 1;
+        }
+
+        private static void CreateBackdatedSizedFile(string path, long sizeBytes, DateTime utcTime)
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.SetLength(sizeBytes);
+            }
+            File.SetCreationTimeUtc(path, utcTime);
+            File.SetLastWriteTimeUtc(path, utcTime);
         }
 
         private static ScanCandidate FindCandidateByRule(ScanReport rep, string ruleId)

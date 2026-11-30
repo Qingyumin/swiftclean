@@ -679,23 +679,31 @@ namespace SwiftClean
     }
 
     /// <summary>
-    /// v7.2 左侧总览底部「圆形彩色粒子涡流扫描球按钮」：
-    /// - 静息态：38 枚多彩微粒（绯红/珍珠白/琥珀金/丝带青/玫瑰粉/星云紫）在曜石黑圆球舱内轻盈游弋；
-    /// - 扫描态：点击后球体边缘能量双弧与全舱彩色微粒同步进入高速顺时针（Clockwise）涡流旋转并拉出流光彗尾，直至扫描结束平滑减速归位。
+    /// v8.6 左侧总览底部「无界渐隐星云 · 四叶风车龙卷风粒子球」：
+    /// - 边缘美学：彻底摒弃硬质圆环与生硬裁剪，采用由内向外多阶平滑消融雾场，自然融入暖石纸面；
+    /// - 静息态：72 枚多尺度微粒由核心向外呈星云状呼吸发散、轻盈律动，越靠近外缘越细腻通透；
+    /// - 运行态：点击后微粒收束为 4 道鲜明的风车式对数螺旋龙卷风旋臂，伴随气旋风带与弧形彗尾在原圆面积内高速卷动；再次点击即刻停止。
     /// </summary>
     public sealed class KineticScanOrbButton : FrameworkElement
     {
         private sealed class SwimParticle
         {
-            public double Angle;
-            public double BaseRadius;
-            public double VortexRadius;
-            public double DriftSpeed;
-            public double BobFreq;
-            public double BobPhase;
-            public double DotRadius;
-            public Color ColorVal;
+            public int ArmIndex;            // 所属风车旋叶 (0..3)
+            public double ArmSlotNorm;      // 在旋叶上的基准归一化位置 (0..1)
+            public double ArmAngleJitter;   // 旋叶流束自然宽度微扰 (rad)
+            public double ArmRadiusJitter;  // 旋叶径向微扰 (px)
+            public double IdleAngle;        // 静息态自由游弋方位角
+            public double BaseRadius;       // 静息态基准发散半径 (18..52 px)
+            public double DriftSpeed;       // 静息态角漂移速度
+            public double BobFreq;          // 静息态径向呼吸频率
+            public double BobPhase;         // 静息态呼吸初相
+            public double DotRadius;        // 微粒核心半径 (0.8..2.05 px)
+            public Color ColorVal;          // 微粒色彩
+            public double LastRenderRadius; // 最近一帧渲染半径（供边界自检校验）
         }
+
+        private const double ControlSize = 116.0;
+        private const double MaxFieldRadius = 55.0;   // 严格控制在原圆形面积内，绝不溢出
 
         private readonly List<SwimParticle> _particles = new List<SwimParticle>();
         private readonly Stopwatch _clock = new Stopwatch();
@@ -704,9 +712,11 @@ namespace SwiftClean
         private bool _loopActive;
         private bool _isScanning;
         private bool _isHovered;
-        private double _spinBlend;      // 0 = 静息轻盈游动, 1 = 高速顺时针涡流旋转
-        private double _ringDeg;        // 外圈顺时针旋转角度（度）
-        private double _completePulse;  // 扫描结束瞬间的扩散柔光环
+        private bool _isStagnantMode;
+        private double _spinBlend;      // 0 = 静息星云呼吸发散, 1 = 四叶风车龙卷风高速旋转
+        private double _vortexPhase;    // 风车龙卷风主相位（顺时针递增 rad）
+        private double _cycloneFlow;    // 沿风车旋叶向风眼卷吸的流动相位 (0..1)
+        private double _completePulse;  // 结束瞬间柔和收束波纹
 
         private static readonly Typeface OrbTypeface = new Typeface(
             new FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"),
@@ -721,13 +731,19 @@ namespace SwiftClean
             FontStretches.Normal);
 
         public event EventHandler ScanRequested;
+        public event EventHandler CancelRequested;
+
+        public bool IsScanningState
+        {
+            get { return _isScanning; }
+        }
 
         public KineticScanOrbButton()
         {
-            Width = 116;
-            Height = 116;
+            Width = ControlSize;
+            Height = ControlSize;
             Cursor = Cursors.Hand;
-            SnapsToDevicePixels = true;
+            SnapsToDevicePixels = false; // 保证亚像素级粒子与渐隐雾场极致丝滑抗锯齿
             SeedParticles();
 
             Loaded += OnLoaded;
@@ -737,39 +753,114 @@ namespace SwiftClean
             MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
-                if (!_isScanning && ScanRequested != null)
+                HandleOrbActivation();
+            };
+        }
+
+        protected override HitTestResult HitTestCore(PointHitTestParameters hitTestParameters)
+        {
+            double w = ActualWidth > 10 ? ActualWidth : Width;
+            double h = ActualHeight > 10 ? ActualHeight : Height;
+            double dx = hitTestParameters.HitPoint.X - w * 0.5;
+            double dy = hitTestParameters.HitPoint.Y - h * 0.5;
+            if (dx * dx + dy * dy <= MaxFieldRadius * MaxFieldRadius)
+            {
+                return new PointHitTestResult(this, hitTestParameters.HitPoint);
+            }
+            return null;
+        }
+
+        public void HandleOrbActivation()
+        {
+            if (_isScanning)
+            {
+                if (CancelRequested != null)
+                {
+                    CancelRequested(this, EventArgs.Empty);
+                }
+            }
+            else
+            {
+                if (ScanRequested != null)
                 {
                     ScanRequested(this, EventArgs.Empty);
                 }
-            };
+            }
+        }
+
+        public string GetCurrentCaptionPair()
+        {
+            string mainTxt = _isScanning
+                ? (_isHovered ? "停止" : (_isStagnantMode ? "分析中" : "扫描中"))
+                : (_isStagnantMode ? "分析" : "扫描");
+            string subTxt = _isScanning
+                ? (_isHovered ? (_isStagnantMode ? "中断分析" : "中断扫描") : "点击可停")
+                : (_isStagnantMode ? "空间透视" : "全盘体检");
+            return mainTxt + "|" + subTxt;
+        }
+
+        public double GetMaxRenderedParticleRadiusForTest()
+        {
+            double maxR = 0.0;
+            for (int i = 0; i < _particles.Count; i++)
+            {
+                if (_particles[i].LastRenderRadius > maxR)
+                    maxR = _particles[i].LastRenderRadius;
+            }
+            return maxR;
+        }
+
+        public double GetSpinBlendForTest()
+        {
+            return _spinBlend;
         }
 
         private void SeedParticles()
         {
             _particles.Clear();
+            // 7 色质数色环（避免 4 旋臂取模同色退化）：珍珠白、敏清绯红、香槟暖金、品牌冰青、珊瑚玫粉、象牙微光、宝石红
             Color[] palette = new Color[]
             {
-                Color.FromRgb(0xEF, 0x3B, 0x39), // 绯红主色
-                Color.FromRgb(0xFA, 0xFA, 0xFA), // 珍珠纯白
-                Color.FromRgb(0xFB, 0xBF, 0x24), // 暖琥珀金
-                Color.FromRgb(0x38, 0xBD, 0xF8), // 品牌丝带青蓝
+                Color.FromRgb(0xFF, 0xFD, 0xF8), // 珍珠星白
+                Color.FromRgb(0xEF, 0x3B, 0x39), // 敏清绯红
+                Color.FromRgb(0xFB, 0xBF, 0x24), // 香槟暖金
+                Color.FromRgb(0x38, 0xBD, 0xF8), // 品牌丝带冰青
                 Color.FromRgb(0xFB, 0x71, 0x85), // 珊瑚玫粉
-                Color.FromRgb(0xC0, 0x84, 0xFC)  // 柔光紫晶
+                Color.FromRgb(0xFF, 0xF7, 0xED), // 暖象牙白
+                Color.FromRgb(0xF4, 0x3F, 0x5E)  // 宝石红芒
             };
 
-            Random rng = new Random(7209);
-            const int count = 38;
-            for (int i = 0; i < count; i++)
+            Random rng = new Random(8629);
+            const int armCount = 4;
+            const int perArm = 24; // 4 * 24 = 96 枚灵动微粒（风眼紧致，向外呈风车扇叶散射）
+            int total = armCount * perArm;
+
+            for (int i = 0; i < total; i++)
             {
+                int arm = i % armCount;
+                int slot = i / armCount;
+                double slotNorm = (slot + 0.20 + rng.NextDouble() * 0.60) / perArm;
+
+                // 静息态由内向外自然渐变散布：避开中央 21px 文字核，由 21.5px 向 52.0px 呼吸消散
+                double radialBias = Math.Pow(rng.NextDouble(), 0.86);
+                double baseR = 21.5 + radialBias * 30.5; // 21.5 .. 52.0 px
+                double outerFactor = (baseR - 21.5) / 30.5;
+
                 SwimParticle p = new SwimParticle();
-                p.Angle = (Math.PI * 2.0 * i / count) + (rng.NextDouble() - 0.5) * 0.24;
-                p.BaseRadius = 24.0 + rng.NextDouble() * 21.5;
-                p.VortexRadius = 23.5 + (i % 6) * 4.1 + rng.NextDouble() * 1.4;
-                p.DriftSpeed = 0.34 + rng.NextDouble() * 0.42;
-                p.BobFreq = 1.15 + rng.NextDouble() * 1.65;
+                p.ArmIndex = arm;
+                p.ArmSlotNorm = slotNorm;
+                // 非对称迎风前缘锐利 + 背风侧扇面粒子拖散（越往旋叶外梢扇面越宽，形成真实风车龙卷风粒子流）
+                p.ArmAngleJitter = -0.04 + Math.Pow(rng.NextDouble(), 1.35) * 0.36;
+                p.ArmRadiusJitter = (rng.NextDouble() - 0.5) * 2.8;
+                p.IdleAngle = (Math.PI * 2.0 * i / total) + (rng.NextDouble() - 0.5) * 0.45;
+                p.BaseRadius = baseR;
+                p.DriftSpeed = (rng.NextDouble() > 0.24 ? 1.0 : -0.65) * (0.18 + rng.NextDouble() * 0.34);
+                p.BobFreq = 0.85 + rng.NextDouble() * 1.45;
                 p.BobPhase = rng.NextDouble() * Math.PI * 2.0;
-                p.DotRadius = 1.75 + rng.NextDouble() * 1.95;
-                p.ColorVal = palette[i % palette.Length];
+                // 越往外缘粒子越纤巧，形成由内向外自然消散的精致空气感
+                p.DotRadius = (1.82 - outerFactor * 0.88) + rng.NextDouble() * 0.34;
+                p.ColorVal = palette[(slot + arm * 2) % palette.Length];
+                p.LastRenderRadius = baseR;
                 _particles.Add(p);
             }
         }
@@ -782,6 +873,15 @@ namespace SwiftClean
             }
             _isScanning = scanning;
             InvalidateVisual();
+        }
+
+        public void SetStagnantMode(bool stagnantMode)
+        {
+            if (_isStagnantMode != stagnantMode)
+            {
+                _isStagnantMode = stagnantMode;
+                InvalidateVisual();
+            }
         }
 
         public void StepSimulationForCapture(double seconds, bool forceScanningState)
@@ -840,55 +940,55 @@ namespace SwiftClean
         {
             _time += dt;
 
-            double targetBlend = _isScanning ? 1.0 : 0.0;
-            double blendRate = _isScanning ? 8.5 : 3.4;
+            double hoverPreview = (_isHovered && !_isScanning) ? 0.24 : 0.0;
+            double targetBlend = _isScanning ? 1.0 : hoverPreview;
+            double blendRate = _isScanning ? 6.8 : 3.6;
             _spinBlend += (targetBlend - _spinBlend) * Math.Min(1.0, dt * blendRate);
-            if (_spinBlend < 0.002 && !_isScanning) _spinBlend = 0.0;
+            if (_spinBlend < 0.002 && targetBlend == 0.0) _spinBlend = 0.0;
             if (_spinBlend > 0.998 && _isScanning) _spinBlend = 1.0;
 
             if (_completePulse > 0.0)
             {
-                _completePulse = Math.Max(0.0, _completePulse - dt * 1.9);
+                _completePulse = Math.Max(0.0, _completePulse - dt * 1.6);
             }
 
-            // WPF 屏幕坐标系 (+X 向右, +Y 向下) 中，角度正向递增 (+dTheta) 严格对应顺时针旋转 (12点->3点->6点->9点)
-            double hoverBoost = (_isHovered && !_isScanning) ? 1.75 : 1.0;
-            double vortexOmega = 9.4; // 高速顺时针角速度 (rad/s ≈ 1.5 圈/秒)
-            _ringDeg = (_ringDeg + dt * (28.0 * hoverBoost + _spinBlend * 520.0)) % 360.0;
+            // 风车龙卷风顺时针旋转角速度 + 沿旋臂向内卷吸流动
+            double hoverBoost = (_isHovered && !_isScanning) ? 1.65 : 1.0;
+            double omega = 0.42 * hoverBoost + _spinBlend * 6.25;
+            _vortexPhase = (_vortexPhase + omega * dt) % (Math.PI * 200.0);
+            _cycloneFlow = (_cycloneFlow + dt * (0.08 + _spinBlend * 0.56)) % 1.0;
 
             for (int i = 0; i < _particles.Count; i++)
             {
                 SwimParticle p = _particles[i];
-                double idleOmega = p.DriftSpeed * hoverBoost;
-                double activeOmega = vortexOmega * (0.86 + (i % 5) * 0.07);
-                double omega = idleOmega * (1.0 - _spinBlend) + activeOmega * _spinBlend;
-                p.Angle += omega * dt;
-                if (p.Angle > Math.PI * 200.0) p.Angle -= Math.PI * 200.0;
+                p.IdleAngle += p.DriftSpeed * hoverBoost * dt;
+                if (p.IdleAngle > Math.PI * 200.0 || p.IdleAngle < -Math.PI * 200.0)
+                    p.IdleAngle = p.IdleAngle % (Math.PI * 2.0);
             }
         }
 
-        private static StreamGeometry BuildClockwiseArc(Point center, double radius, double startDeg, double sweepDeg)
+        private static double Clamp01(double v)
         {
-            StreamGeometry geom = new StreamGeometry();
-            if (sweepDeg <= 0.5 || radius <= 1.0)
-            {
-                geom.Freeze();
-                return geom;
-            }
-            if (sweepDeg > 359.0) sweepDeg = 359.0;
+            if (v <= 0.0) return 0.0;
+            if (v >= 1.0) return 1.0;
+            return v;
+        }
 
-            double startRad = startDeg * Math.PI / 180.0;
-            double endRad = (startDeg + sweepDeg) * Math.PI / 180.0;
-            Point p0 = new Point(center.X + Math.Cos(startRad) * radius, center.Y + Math.Sin(startRad) * radius);
-            Point p1 = new Point(center.X + Math.Cos(endRad) * radius, center.Y + Math.Sin(endRad) * radius);
+        // 计算四叶风车式龙卷风旋臂上参数 s (0=风眼内圈, 1=旋叶外梢) 的极坐标点
+        private Point ComputePinwheelSpiralPoint(Point center, int armIndex, double s, double angleJitter, double radiusJitter, out double outRadius)
+        {
+            double cs = Clamp01(s);
+            // 严格限制在 [20.5, 53.8] 半径区间：既让中央文案风眼 100% 干净通透，又严格保持在原圆圈面积内旋转
+            double r = 20.5 + cs * 33.0 + radiusJitter * (0.65 - cs * 0.25);
+            if (r < 19.5) r = 19.5;
+            if (r > MaxFieldRadius - 1.0) r = MaxFieldRadius - 1.0;
 
-            using (StreamGeometryContext ctx = geom.Open())
-            {
-                ctx.BeginFigure(p0, false, false);
-                ctx.ArcTo(p1, new Size(radius, radius), 0.0, sweepDeg > 180.0, SweepDirection.Clockwise, true, false);
-            }
-            geom.Freeze();
-            return geom;
+            // 风车弯曲对数螺旋 + 背风扇面散射：顺时针旋转 (+_vortexPhase) 时，风眼紧束领跑、外梢优雅弯掠并散开成风车粒子流
+            double spiralLag = cs * 1.62 + cs * cs * 0.82;
+            double fanJitter = angleJitter * (0.38 + cs * 0.92);
+            double theta = _vortexPhase + armIndex * (Math.PI * 0.5) - spiralLag - fanJitter;
+            outRadius = r;
+            return new Point(center.X + Math.Cos(theta) * r, center.Y + Math.Sin(theta) * r);
         }
 
         protected override void OnRender(DrawingContext dc)
@@ -896,128 +996,187 @@ namespace SwiftClean
             double w = ActualWidth > 10 ? ActualWidth : Width;
             double h = ActualHeight > 10 ? ActualHeight : Height;
             Point c = new Point(w * 0.5, h * 0.5);
-            const double sphereR = 50.0;
 
-            // 1. 底部暖石面柔和投影与悬停/扫描态绯红呼吸光晕
-            RadialGradientBrush shadowGrad = new RadialGradientBrush();
-            shadowGrad.Center = new Point(0.5, 0.54);
-            shadowGrad.GradientOrigin = new Point(0.5, 0.54);
-            byte haloR = (_isScanning || _isHovered) ? (byte)0xEF : (byte)0x18;
-            byte haloG = (_isScanning || _isHovered) ? (byte)0x3B : (byte)0x18;
-            byte haloB = (_isScanning || _isHovered) ? (byte)0x39 : (byte)0x1C;
-            byte haloAlpha = (byte)(36 + _spinBlend * 48 + (_isHovered ? 18 : 0));
-            shadowGrad.GradientStops.Add(new GradientStop(Color.FromArgb(haloAlpha, haloR, haloG, haloB), 0.55));
-            shadowGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, haloR, haloG, haloB), 1.0));
-            shadowGrad.Freeze();
-            dc.DrawEllipse(shadowGrad, null, new Point(c.X, c.Y + 2.0), sphereR + 8.0, sphereR + 8.0);
+            // 1. 无边界由内向外渐隐底雾（零硬边框、零裁剪环，从深邃曜石风眼向暖石底面丝滑消融至全透明）
+            double breathe = Math.Sin(_time * 1.7) * 1.4;
+            double mistR = MaxFieldRadius + breathe * 0.5;
+            byte tintR = (byte)(0x18 + (int)(_spinBlend * 26.0));
+            byte tintG = 0x16;
+            byte tintB = (byte)(0x1D - (int)(_spinBlend * 3.0));
 
-            // 2. 曜石黑球体底座
-            RadialGradientBrush sphereBg = new RadialGradientBrush();
-            sphereBg.Center = new Point(0.36, 0.30);
-            sphereBg.GradientOrigin = new Point(0.36, 0.30);
-            sphereBg.GradientStops.Add(new GradientStop(Color.FromRgb(0x28, 0x27, 0x30), 0.0));
-            sphereBg.GradientStops.Add(new GradientStop(Color.FromRgb(0x14, 0x14, 0x18), 0.68));
-            sphereBg.GradientStops.Add(new GradientStop(Color.FromRgb(0x27, 0x16, 0x19), 1.0));
-            sphereBg.Freeze();
+            RadialGradientBrush nebulaMist = new RadialGradientBrush();
+            nebulaMist.Center = new Point(0.5, 0.5);
+            nebulaMist.GradientOrigin = new Point(0.5, 0.5);
+            nebulaMist.GradientStops.Add(new GradientStop(Color.FromArgb(234, 0x14, 0x14, 0x19), 0.00));
+            nebulaMist.GradientStops.Add(new GradientStop(Color.FromArgb(210, 0x16, 0x15, 0x1C), 0.27));
+            nebulaMist.GradientStops.Add(new GradientStop(Color.FromArgb(148, tintR, tintG, tintB), 0.46));
+            nebulaMist.GradientStops.Add(new GradientStop(Color.FromArgb(78, tintR, tintG, tintB), 0.65));
+            nebulaMist.GradientStops.Add(new GradientStop(Color.FromArgb(28, tintR, tintG, tintB), 0.82));
+            nebulaMist.GradientStops.Add(new GradientStop(Color.FromArgb(6, tintR, tintG, tintB), 0.93));
+            nebulaMist.GradientStops.Add(new GradientStop(Color.FromArgb(0, tintR, tintG, tintB), 1.00));
+            nebulaMist.Freeze();
+            dc.DrawEllipse(nebulaMist, null, c, mistR, mistR);
 
-            Pen outerRimPen = new Pen(
-                new SolidColorBrush(_isHovered || _spinBlend > 0.1
-                    ? Color.FromArgb(210, 0xEF, 0x3B, 0x39)
-                    : Color.FromRgb(0x36, 0x36, 0x3F)),
-                1.4);
-            dc.DrawEllipse(sphereBg, outerRimPen, c, sphereR, sphereR);
-
-            // 3. 球体内部裁剪区：绘制顺时针旋转刻度环 + 多彩游动/涡流粒子
-            EllipseGeometry clipCircle = new EllipseGeometry(c, sphereR - 1.2, sphereR - 1.2);
-            clipCircle.Freeze();
-            dc.PushClip(clipCircle);
-
-            // 外层微光轨道细环与顺时针旋转刻度（让圆形按钮本身的顺时针旋转清晰可感）
-            Pen trackPen = new Pen(new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)), 0.8);
-            dc.DrawEllipse(null, trackPen, c, 44.5, 44.5);
-
-            byte tickAlpha = (byte)(38 + _spinBlend * 95);
-            Pen tickPen = new Pen(new SolidColorBrush(Color.FromArgb(tickAlpha, 0xFA, 0xFA, 0xFA)), 1.15);
-            for (int k = 0; k < 12; k++)
+            // 2. 风车龙卷风旋翼流光气旋带（点击运行或悬停蓄力时浮现 4 条弯曲风车旋叶，边缘向内到外渐隐）
+            if (_spinBlend > 0.03)
             {
-                double deg = _ringDeg + k * 30.0;
-                double rad = deg * Math.PI / 180.0;
-                double rIn = (k % 3 == 0) ? 43.2 : 45.2;
-                double rOut = 48.0;
-                Point t0 = new Point(c.X + Math.Cos(rad) * rIn, c.Y + Math.Sin(rad) * rIn);
-                Point t1 = new Point(c.X + Math.Cos(rad) * rOut, c.Y + Math.Sin(rad) * rOut);
-                dc.DrawLine(tickPen, t0, t1);
+                const int bladeSteps = 9;
+                for (int arm = 0; arm < 4; arm++)
+                {
+                    Color bladeTint = (arm % 2 == 0)
+                        ? Color.FromRgb(0xEF, 0x3B, 0x39)
+                        : (_isStagnantMode ? Color.FromRgb(0xFB, 0xBF, 0x24) : Color.FromRgb(0x38, 0xBD, 0xF8));
+
+                    for (int seg = 0; seg < bladeSteps; seg++)
+                    {
+                        double s0 = 0.05 + (double)seg / bladeSteps * 0.88;
+                        double s1 = 0.05 + (double)(seg + 1) / bladeSteps * 0.88;
+                        double dummyR0;
+                        double dummyR1;
+                        Point p0 = ComputePinwheelSpiralPoint(c, arm, s0, 0.0, 0.0, out dummyR0);
+                        Point p1 = ComputePinwheelSpiralPoint(c, arm, s1, 0.0, 0.0, out dummyR1);
+
+                        // 气旋带中段最凝练，两端（风眼与外缘）自然消融无硬界
+                        double bell = Math.Sin(Clamp01((s0 + s1) * 0.5) * Math.PI);
+                        double outerSoft = Clamp01((0.97 - s1) / 0.28);
+                        byte segAlpha = (byte)(86.0 * _spinBlend * bell * outerSoft);
+                        if (segAlpha < 3) continue;
+
+                        double strokeW = (2.5 - s0 * 1.75) * (0.65 + 0.35 * _spinBlend);
+                        Pen bladePen = new Pen(new SolidColorBrush(Color.FromArgb(segAlpha, bladeTint.R, bladeTint.G, bladeTint.B)), strokeW);
+                        bladePen.StartLineCap = PenLineCap.Round;
+                        bladePen.EndLineCap = PenLineCap.Round;
+                        bladePen.Freeze();
+                        dc.DrawLine(bladePen, p0, p1);
+                    }
+                }
             }
 
-            // 扫描态高速顺时针双能量流光外弧（绯红 + 丝带青蓝）
-            if (_spinBlend > 0.03 || _isHovered)
-            {
-                double arcOpacity = Math.Max(_spinBlend, _isHovered ? 0.38 : 0.0);
-                Pen crimsonArcPen = new Pen(new SolidColorBrush(Color.FromArgb((byte)(230 * arcOpacity), 0xEF, 0x3B, 0x39)), 2.4);
-                crimsonArcPen.StartLineCap = PenLineCap.Round;
-                crimsonArcPen.EndLineCap = PenLineCap.Round;
-                dc.DrawGeometry(null, crimsonArcPen, BuildClockwiseArc(c, 47.6, _ringDeg, 138.0));
-
-                Pen cyanArcPen = new Pen(new SolidColorBrush(Color.FromArgb((byte)(205 * arcOpacity), 0x38, 0xBD, 0xF8)), 2.0);
-                cyanArcPen.StartLineCap = PenLineCap.Round;
-                cyanArcPen.EndLineCap = PenLineCap.Round;
-                dc.DrawGeometry(null, cyanArcPen, BuildClockwiseArc(c, 47.6, _ringDeg + 185.0, 92.0));
-            }
-
-            // 38 枚彩色粒子：静息时有机游动，点击扫描时收束入顺时针涡流并拖曳流光彗尾
+            // 3. 72 枚动态微粒：静息时由内向外呼吸分散浮动；运行时收束进 4 条风车龙卷风旋叶高速卷动
             for (int i = 0; i < _particles.Count; i++)
             {
                 SwimParticle p = _particles[i];
-                double idleBobR = Math.Sin(_time * p.BobFreq + p.BobPhase) * 4.2;
-                double idleBobTan = Math.Cos(_time * p.BobFreq * 0.82 + p.BobPhase) * 0.14;
 
-                double curR = (p.BaseRadius + idleBobR) * (1.0 - _spinBlend) + p.VortexRadius * _spinBlend;
-                double curAng = p.Angle + idleBobTan * (1.0 - _spinBlend);
+                // (a) 静息星云态位置：径向呼吸发散 + 切向微摆（避开中央文案区，外围粒子轻盈游离消融）
+                double breatheR = Math.Sin(_time * p.BobFreq + p.BobPhase) * 4.2
+                                + Math.Cos(_time * 0.62 + p.ArmIndex * 1.57) * 1.6;
+                double idleR = p.BaseRadius + breatheR;
+                if (idleR < 20.5) idleR = 20.5;
+                if (idleR > MaxFieldRadius - 1.2) idleR = MaxFieldRadius - 1.2;
 
-                Point pt = new Point(c.X + Math.Cos(curAng) * curR, c.Y + Math.Sin(curAng) * curR);
+                double idleSway = Math.Sin(_time * p.BobFreq * 0.75 + p.BobPhase) * 0.16;
+                double idleAng = p.IdleAngle + idleSway;
+                Point idlePt = new Point(c.X + Math.Cos(idleAng) * idleR, c.Y + Math.Sin(idleAng) * idleR);
 
-                // 高速顺时针旋转时绘制弯曲流光彗尾（位于当前粒子逆向角度后方，视觉呈现顺时针飞驰）
-                if (_spinBlend > 0.08)
+                // (b) 四叶风车龙卷风位置：粒子沿各自风车叶片持续向风眼旋转卷入 (1 -> 0 循环)
+                double flowS = p.ArmSlotNorm - _cycloneFlow;
+                while (flowS < 0.0) flowS += 1.0;
+                while (flowS >= 1.0) flowS -= 1.0;
+
+                double vortexR;
+                Point vortexPt = ComputePinwheelSpiralPoint(c, p.ArmIndex, flowS, p.ArmAngleJitter, p.ArmRadiusJitter, out vortexR);
+
+                // 平滑插值过渡（保持严格在同圆面积内）
+                Point pt = new Point(
+                    idlePt.X + (vortexPt.X - idlePt.X) * _spinBlend,
+                    idlePt.Y + (vortexPt.Y - idlePt.Y) * _spinBlend);
+
+                double dx = pt.X - c.X;
+                double dy = pt.Y - c.Y;
+                double curR = Math.Sqrt(dx * dx + dy * dy);
+                p.LastRenderRadius = curR;
+
+                // 由内向外边缘自然淡化因子：越靠近 MaxFieldRadius 透明度越低，彻底杜绝硬圈感
+                double edgeFade = Clamp01((MaxFieldRadius - curR) / 17.5);
+                double innerEyeFade = Clamp01((curR - 14.5) / 5.5);
+                double visibility = edgeFade * innerEyeFade;
+                if (visibility <= 0.02) continue;
+
+                // 运行态绘制顺着风车旋叶弯曲方向的龙卷风粒子流线拖尾
+                if (_spinBlend > 0.10)
                 {
-                    double tailSweep = (12.0 + p.DotRadius * 6.5) * _spinBlend;
-                    double headDeg = curAng * 180.0 / Math.PI;
-                    Pen tailPen = new Pen(
-                        new SolidColorBrush(Color.FromArgb((byte)(145 * _spinBlend), p.ColorVal.R, p.ColorVal.G, p.ColorVal.B)),
-                        Math.Max(1.2, p.DotRadius * 0.88));
-                    tailPen.StartLineCap = PenLineCap.Round;
-                    tailPen.EndLineCap = PenLineCap.Round;
-                    dc.DrawGeometry(null, tailPen, BuildClockwiseArc(c, curR, headDeg - tailSweep, tailSweep));
+                    double tailLenS = (0.095 + p.DotRadius * 0.032) * _spinBlend;
+                    double dummyTailMidR;
+                    double dummyTailEndR;
+                    Point tailMid = ComputePinwheelSpiralPoint(c, p.ArmIndex, Clamp01(flowS + tailLenS * 0.5), p.ArmAngleJitter, p.ArmRadiusJitter, out dummyTailMidR);
+                    Point tailEnd = ComputePinwheelSpiralPoint(c, p.ArmIndex, Clamp01(flowS + tailLenS), p.ArmAngleJitter, p.ArmRadiusJitter, out dummyTailEndR);
+
+                    Point blendMid = new Point(
+                        pt.X + (tailMid.X - vortexPt.X) * _spinBlend,
+                        pt.Y + (tailMid.Y - vortexPt.Y) * _spinBlend);
+                    Point blendEnd = new Point(
+                        pt.X + (tailEnd.X - vortexPt.X) * _spinBlend,
+                        pt.Y + (tailEnd.Y - vortexPt.Y) * _spinBlend);
+
+                    byte tailA1 = (byte)(155.0 * _spinBlend * visibility);
+                    byte tailA2 = (byte)(72.0 * _spinBlend * visibility);
+                    if (tailA1 > 4)
+                    {
+                        Pen penNear = new Pen(new SolidColorBrush(Color.FromArgb(tailA1, p.ColorVal.R, p.ColorVal.G, p.ColorVal.B)), Math.Max(0.95, p.DotRadius * 0.92));
+                        penNear.StartLineCap = PenLineCap.Round;
+                        penNear.EndLineCap = PenLineCap.Round;
+                        penNear.Freeze();
+                        dc.DrawLine(penNear, pt, blendMid);
+                    }
+                    if (tailA2 > 3)
+                    {
+                        Pen penFar = new Pen(new SolidColorBrush(Color.FromArgb(tailA2, p.ColorVal.R, p.ColorVal.G, p.ColorVal.B)), Math.Max(0.65, p.DotRadius * 0.55));
+                        penFar.StartLineCap = PenLineCap.Round;
+                        penFar.EndLineCap = PenLineCap.Round;
+                        penFar.Freeze();
+                        dc.DrawLine(penFar, blendMid, blendEnd);
+                    }
                 }
 
-                // 粒子柔光晕与核心高光点
-                SolidColorBrush glowBr = new SolidColorBrush(Color.FromArgb(62, p.ColorVal.R, p.ColorVal.G, p.ColorVal.B));
-                dc.DrawEllipse(glowBr, null, pt, p.DotRadius * 2.05, p.DotRadius * 2.05);
+                // 微粒柔和光晕与精致星核（静息时微闪呼吸）
+                double twinkle = 0.78 + 0.22 * Math.Sin(_time * (p.BobFreq * 1.4) + p.BobPhase);
+                double dotR = p.DotRadius * (0.92 + 0.14 * _spinBlend);
+                byte glowAlpha = (byte)(54.0 * visibility * twinkle);
+                byte coreAlpha = (byte)(232.0 * visibility * (0.85 + 0.15 * twinkle));
 
-                SolidColorBrush coreBr = new SolidColorBrush(Color.FromArgb(238, p.ColorVal.R, p.ColorVal.G, p.ColorVal.B));
-                dc.DrawEllipse(coreBr, null, pt, p.DotRadius, p.DotRadius);
+                if (glowAlpha > 2)
+                {
+                    SolidColorBrush glowBr = new SolidColorBrush(Color.FromArgb(glowAlpha, p.ColorVal.R, p.ColorVal.G, p.ColorVal.B));
+                    glowBr.Freeze();
+                    dc.DrawEllipse(glowBr, null, pt, dotR * 2.15, dotR * 2.15);
+                }
+                if (coreAlpha > 4)
+                {
+                    SolidColorBrush coreBr = new SolidColorBrush(Color.FromArgb(coreAlpha, p.ColorVal.R, p.ColorVal.G, p.ColorVal.B));
+                    coreBr.Freeze();
+                    dc.DrawEllipse(coreBr, null, pt, dotR, dotR);
+                }
             }
 
-            // 扫描完成瞬间的柔光完成波纹
+            // 完成瞬间的一抹轻盈柔雾呼吸（无硬圈线）
             if (_completePulse > 0.02)
             {
-                double waveR = 22.0 + (1.0 - _completePulse) * 27.0;
-                Pen wavePen = new Pen(new SolidColorBrush(Color.FromArgb((byte)(190 * _completePulse), 0x34, 0xD3, 0x99)), 2.0);
-                dc.DrawEllipse(null, wavePen, c, waveR, waveR);
+                double waveR = 20.0 + (1.0 - _completePulse) * 26.0;
+                RadialGradientBrush pulseGrad = new RadialGradientBrush();
+                pulseGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0x34, 0xD3, 0x99), 0.55));
+                pulseGrad.GradientStops.Add(new GradientStop(Color.FromArgb((byte)(95 * _completePulse), 0x34, 0xD3, 0x99), 0.80));
+                pulseGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0x34, 0xD3, 0x99), 1.00));
+                pulseGrad.Freeze();
+                dc.DrawEllipse(pulseGrad, null, c, waveR, waveR);
             }
 
-            // 4. 中央微磨砂暗核护盾与高对比度扫描文案
+            // 4. 龙卷风中央柔和风眼暗核与精致文案（无边界自然渐隐，确保文字清晰优雅）
             RadialGradientBrush coreVeil = new RadialGradientBrush();
-            coreVeil.GradientStops.Add(new GradientStop(Color.FromArgb(228, 0x13, 0x13, 0x17), 0.0));
-            coreVeil.GradientStops.Add(new GradientStop(Color.FromArgb(196, 0x13, 0x13, 0x17), 0.72));
-            coreVeil.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0x13, 0x13, 0x17), 1.0));
+            coreVeil.GradientStops.Add(new GradientStop(Color.FromArgb(226, 0x13, 0x13, 0x18), 0.00));
+            coreVeil.GradientStops.Add(new GradientStop(Color.FromArgb(188, 0x13, 0x13, 0x18), 0.56));
+            coreVeil.GradientStops.Add(new GradientStop(Color.FromArgb(72, 0x13, 0x13, 0x18), 0.82));
+            coreVeil.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0x13, 0x13, 0x18), 1.00));
             coreVeil.Freeze();
-            dc.DrawEllipse(coreVeil, null, c, 26.0, 26.0);
+            dc.DrawEllipse(coreVeil, null, c, 25.5, 25.5);
 
-            string mainTxt = _isScanning ? "扫描中" : "扫描";
-            Brush mainFg = _isScanning
-                ? new SolidColorBrush(Color.FromRgb(0xFC, 0xA5, 0xA5))
-                : Brushes.White;
-            double mainFontSize = _isScanning ? 13.0 : 14.8;
+            string mainTxt = _isScanning
+                ? (_isHovered ? "停止" : (_isStagnantMode ? "分析中" : "扫描中"))
+                : (_isStagnantMode ? "分析" : "扫描");
+            SolidColorBrush mainFg = new SolidColorBrush(_isScanning
+                ? (_isHovered ? Color.FromRgb(0xFF, 0x80, 0x80) : Color.FromRgb(0xFD, 0xA4, 0xAF))
+                : Colors.White);
+            mainFg.Freeze();
+            double mainFontSize = (_isScanning && !_isHovered) ? 12.6 : 14.2;
 
             FormattedText ftMain = new FormattedText(
                 mainTxt,
@@ -1026,19 +1185,23 @@ namespace SwiftClean
                 OrbTypeface,
                 mainFontSize,
                 mainFg);
-            dc.DrawText(ftMain, new Point(c.X - ftMain.Width * 0.5, c.Y - ftMain.Height * 0.62 - 2.0));
+            dc.DrawText(ftMain, new Point(c.X - ftMain.Width * 0.5, c.Y - ftMain.Height * 0.62 - 1.8));
 
-            string subTxt = _isScanning ? "多线程检索" : "全盘体检";
+            string subTxt = _isScanning
+                ? (_isHovered ? (_isStagnantMode ? "中断分析" : "中断扫描") : "点击可停")
+                : (_isStagnantMode ? "空间透视" : "全盘体检");
+            SolidColorBrush subFg = new SolidColorBrush(_isScanning
+                ? Color.FromRgb(0xE4, 0xE4, 0xE7)
+                : Color.FromRgb(0xA8, 0xA2, 0x9E));
+            subFg.Freeze();
             FormattedText ftSub = new FormattedText(
                 subTxt,
                 CultureInfo.CurrentCulture,
                 FlowDirection.LeftToRight,
                 OrbSubTypeface,
-                9.2,
-                new SolidColorBrush(_isScanning ? Color.FromRgb(0xE4, 0xE4, 0xE7) : Color.FromRgb(0xA1, 0xA1, 0xAA)));
-            dc.DrawText(ftSub, new Point(c.X - ftSub.Width * 0.5, c.Y + 5.5));
-
-            dc.Pop();
+                8.9,
+                subFg);
+            dc.DrawText(ftSub, new Point(c.X - ftSub.Width * 0.5, c.Y + 5.2));
         }
     }
 
@@ -1052,8 +1215,16 @@ namespace SwiftClean
         private string _activeGradeFilter = "ALL";
         private string _activeQuadrantFilter = "";
         private string _searchKeyword = "";
-        private string _activeNavPage = "CLEAN"; // CLEAN | RADAR | LAB | VAULT
+        private string _activeNavPage = "CLEAN"; // CLEAN | RADAR | STAGNANT | LAB | VAULT
         private string _labBannerStatus = "";
+        private StagnantScanReport _stagnantReport;
+        private string _stagnantDriveKey = "ALL";
+        private string _stagnantFilter = "ALL"; // ALL | HIGH | AGE_180 | AGE_730 | TREASURE | WHITELIST
+        private string _stagnantToastText = "";
+        private string _expandedStagnantTagPath = "";
+        private bool _isScanningStagnant;
+        private string _stagnantTestRoot;
+        private string _stagnantTestWhitelistPath;
         private bool _useSafeVaultMode = true;
         private bool _hasSecondaryVaultDrive = true;
         private bool _isExecutingClean;
@@ -1081,19 +1252,37 @@ namespace SwiftClean
         private static readonly Brush BrCrimsonSoft = Freeze(new SolidColorBrush(Color.FromRgb(0xFE, 0xE2, 0xE2)));
         private static readonly Brush BrAmberText = Freeze(new SolidColorBrush(Color.FromRgb(0xB4, 0x53, 0x09)));
         private static readonly Brush BrAmberSoft = Freeze(new SolidColorBrush(Color.FromRgb(0xFE, 0xF3, 0xC7)));
+        private static readonly Brush BrEmeraldText = Freeze(new SolidColorBrush(Color.FromRgb(0x16, 0x65, 0x34)));
+        private static readonly Brush BrEmeraldSoft = Freeze(new SolidColorBrush(Color.FromRgb(0xDC, 0xFC, 0xE7)));
 
         // UI Controls
         private readonly List<Border> _navButtons = new List<Border>();
+        private TextBlock _txtDriveCardTitle;
         private TextBlock _txtDriveFreeBig;
         private TextBlock _txtDriveUsedPct;
         private TextBlock _txtDriveMeta;
         private Border _barDriveFill;
         private Border _barDriveForecast;
         private readonly List<Border> _gradePills = new List<Border>();
+        private TextBlock _txtQuadSectionHead;
         private readonly Border[] _quadTiles = new Border[4];
+        private readonly TextBlock[] _quadTitles = new TextBlock[4];
         private readonly TextBlock[] _quadValues = new TextBlock[4];
         private readonly TextBlock[] _quadCounts = new TextBlock[4];
         private KineticScanOrbButton _scanOrbBtn;
+        private TextBlock _txtSearchPlaceholder;
+        private string _activeStagnantQuadFilter = "";
+
+        private static readonly string[] CleanPillKeys = new string[] { "ALL", "S", "A", "B", "L" };
+        private static readonly string[] CleanPillLabels = new string[] { "全部", "S 必清", "A 秒清", "B 审慎", "L 铁锁" };
+        private static readonly string[] StagPillKeys = new string[] { "ALL", "HIGH", "AGE_180", "TREASURE", "WHITELIST" };
+        private static readonly string[] StagPillLabels = new string[] { "全部", "高冗余", "1年+", "原稿", "白名单" };
+
+        private static readonly string[] CleanQuadKeys = new string[] { "SYS_BRW", "PKG_WOF", "IM_INST", "IDE" };
+        private static readonly string[] CleanQuadTitles = new string[] { "系统与浏览器", "研发与压缩库", "办公与安装包", "IDE 与冷会话" };
+        private static readonly string[] CleanQuadSubs = new string[] { "Temp / 更新 / 缓存", "npm / 构建 / WOF", "飞书升级包 / 旧安装包", "VS Code / 历史快照" };
+        private static readonly string[] StagQuadKeys = new string[] { "STAG_PACK", "STAG_DEV", "STAG_COLD", "STAG_SAFE" };
+        private static readonly string[] StagQuadTitles = new string[] { "压缩包与安装包", "闲置工程依赖", "长期未动大文件", "原稿与免扰白名单" };
 
         private TextBox _searchBox;
         private Border _btnScopeLive;
@@ -1192,13 +1381,28 @@ namespace SwiftClean
         private int _activeManualChapterIdx = 0;
         private readonly List<Border> _manualTocBorders = new List<Border>();
         private StackPanel _manualBodyHost;
+        private Border _dialogModalOverlay;
+        private Border _dialogBadgeBorder;
+        private TextBlock _dialogBadgeTxt;
+        private TextBlock _dialogTitleTxt;
+        private TextBlock _dialogMessageTxt;
+        private Border _dialogMetaWrap;
+        private StackPanel _dialogMetaHost;
+        private TextBlock _dialogFootnoteTxt;
+        private Border _dialogLinkBtn;
+        private TextBlock _dialogLinkTxt;
+        private Border _dialogCancelBtn;
+        private TextBlock _dialogCancelTxt;
+        private Border _dialogPrimaryBtn;
+        private TextBlock _dialogPrimaryTxt;
+        private bool _dialogPrimaryIsCrimson;
+        private Action<int> _dialogResolveCallback; // 0 = Cancel, 1 = Primary, 2 = SecondaryLink
         private FullWindowParticleOverlay _fullBurstOverlay;
         private int _radarSubTab; // 0 = 全盘大目录透视, 1 = 巨型与查重文件, 2 = 近7日增长追踪
         private Border _upperCleanHeroWrap;
         private Border _upperCleanTrioWrap;
         private Border _subPageCompactBar;
         private TextBlock _txtSubPageSummary;
-        private Border _btnCancelScan;
         private Path _pathMaxRestoreIcon;
 
         public MainWindow() : this(ExecutionScope.LiveAuthorized, true)
@@ -1296,6 +1500,21 @@ namespace SwiftClean
 
             KeyDown += delegate(object s, KeyEventArgs ke)
             {
+                if (_dialogModalOverlay != null && _dialogModalOverlay.Visibility == Visibility.Visible)
+                {
+                    if (ke.Key == Key.Escape)
+                    {
+                        ResolveSwiftDialog(0);
+                        ke.Handled = true;
+                        return;
+                    }
+                    if (ke.Key == Key.Enter)
+                    {
+                        ResolveSwiftDialog(1);
+                        ke.Handled = true;
+                        return;
+                    }
+                }
                 if (ke.Key == Key.Escape)
                 {
                     if (_manualModalOverlay != null && _manualModalOverlay.Visibility == Visibility.Visible)
@@ -1648,6 +1867,11 @@ namespace SwiftClean
             _manualModalOverlay = BuildManualModalOverlay();
             Panel.SetZIndex(_manualModalOverlay, 965);
             _layeredStage.Children.Add(_manualModalOverlay);
+
+            // 统一品牌高定轻量对话框遮罩层（彻底取代系统原生老旧 MessageBox 弹窗）
+            _dialogModalOverlay = BuildSwiftDialogOverlay();
+            Panel.SetZIndex(_dialogModalOverlay, 985);
+            _layeredStage.Children.Add(_dialogModalOverlay);
 
             // 顶层全界面彩色圆形粒子爆炸画布 (跨越全部三层 1120×720)
             _fullBurstOverlay = new FullWindowParticleOverlay();
@@ -2106,8 +2330,9 @@ namespace SwiftClean
                 Margin = new Thickness(0, 10, 0, 0)
             };
 
-            navStack.Children.Add(CreateNavIcon("CLEAN", "共识清理", "开源白名单秒清", "M 4,5 H 16 V 9 H 4 Z M 4,12 H 11 V 16 H 4 Z M 13,12 H 16 V 16 H 13 Z", true));
+            navStack.Children.Add(CreateNavIcon("CLEAN", "共识清理", "C盘开源白名单秒清", "M 4,5 H 16 V 9 H 4 Z M 4,12 H 11 V 16 H 4 Z M 13,12 H 16 V 16 H 13 Z", true));
             navStack.Children.Add(CreateNavIcon("RADAR", "全盘透视", "大目录排行·巨型查重·7日追踪", "M 10,3 A 7,7 0 1 0 10,17 A 7,7 0 1 0 10,3 Z M 10,6.5 A 3.5,3.5 0 1 0 10,13.5 M 10,10 L 15,5", false));
+            navStack.Children.Add(CreateNavIcon("STAGNANT", "空间分析", "非系统盘冷文件透视 · 免扰白名单", "M 3.5,6.5 H 16.5 V 16 H 3.5 Z M 3.5,6.5 L 5.8,3.6 H 14.2 L 16.5,6.5 M 10,9.4 V 12.4 L 12.3,13.7", false));
             navStack.Children.Add(CreateNavIcon("LAB", "存储扩展", "三大系统巨兽调优·跨卷搬家", "M 10,2.5 L 17,6.5 V 13.5 L 10,17.5 L 3,13.5 V 6.5 Z M 10,7 V 13 M 7,10 H 13", false));
             navStack.Children.Add(CreateNavIcon("VAULT", "后悔归位", "批次还原与安全铁锁", "M 5,9 H 15 V 16.5 H 5 Z M 7,9 V 6.5 A 3,3 0 0 1 13,6.5 V 9", false));
 
@@ -2136,7 +2361,7 @@ namespace SwiftClean
             btnRescan.MouseEnter += delegate
             {
                 btnRescan.Background = new SolidColorBrush(Color.FromRgb(0x22, 0x22, 0x28));
-                ShowRailHoverBadge(btnRescan, "重新体检", "重扫当前磁盘");
+                ShowRailHoverBadge(btnRescan, "重新体检", "重扫当前模式磁盘");
             };
             btnRescan.MouseLeave += delegate
             {
@@ -2146,7 +2371,10 @@ namespace SwiftClean
             btnRescan.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
-                TriggerScanAsync(_currentScope, _currentScope == ExecutionScope.SandboxTargetRange);
+                if (string.Equals(_activeNavPage, "STAGNANT", StringComparison.Ordinal))
+                    TriggerStagnantScanAsync(_stagnantDriveKey);
+                else
+                    TriggerScanAsync(_currentScope, _currentScope == ExecutionScope.SandboxTargetRange);
             };
             bottomStack.Children.Add(btnRescan);
 
@@ -2276,12 +2504,13 @@ namespace SwiftClean
         private void UpdateCleanDashboardCollapseState()
         {
             bool isClean = string.Equals(_activeNavPage, "CLEAN", StringComparison.Ordinal);
+            bool isStagnant = string.Equals(_activeNavPage, "STAGNANT", StringComparison.Ordinal);
             if (_upperCleanHeroWrap != null)
                 _upperCleanHeroWrap.Visibility = isClean ? Visibility.Visible : Visibility.Collapsed;
             if (_upperCleanTrioWrap != null)
                 _upperCleanTrioWrap.Visibility = isClean ? Visibility.Visible : Visibility.Collapsed;
             if (_subPageCompactBar != null)
-                _subPageCompactBar.Visibility = isClean ? Visibility.Collapsed : Visibility.Visible;
+                _subPageCompactBar.Visibility = (isClean || isStagnant) ? Visibility.Collapsed : Visibility.Visible;
         }
 
         private void SwitchNavPage(string pageKey)
@@ -2302,7 +2531,16 @@ namespace SwiftClean
                         p.Stroke = new SolidColorBrush(active ? Colors.White : Color.FromRgb(0x8E, 0x8E, 0x98));
                 }
             }
+            RefreshScopeSwitchVisuals();
             UpdateCleanDashboardCollapseState();
+            UpdateDriveAndSummaryVisuals();
+
+            if (string.Equals(pageKey, "STAGNANT", StringComparison.Ordinal) && _stagnantReport == null && !_isScanningStagnant)
+            {
+                RebuildWorkbenchList();
+                TriggerStagnantScanAsync(_stagnantDriveKey);
+                return;
+            }
             RebuildWorkbenchList();
         }
 
@@ -2399,13 +2637,14 @@ namespace SwiftClean
                 BorderThickness = new Thickness(2),
                 Margin = new Thickness(0, 0, 7, 0)
             });
-            dcBrand.Children.Add(new TextBlock
+            _txtDriveCardTitle = new TextBlock
             {
                 Text = "Windows 系统盘 (C:)",
                 FontSize = 11.8,
                 FontWeight = FontWeights.Medium,
                 Foreground = new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xD8))
-            });
+            };
+            dcBrand.Children.Add(_txtDriveCardTitle);
             dcTop.Children.Add(dcBrand);
 
             _txtDriveUsedPct = new TextBlock
@@ -2488,7 +2727,7 @@ namespace SwiftClean
             col.Children.Add(pillRow);
 
             // 4. 分区小标题
-            TextBlock quadHead = new TextBlock
+            _txtQuadSectionHead = new TextBlock
             {
                 Text = "四象限来源分布 (点击单筛)",
                 FontSize = 11.6,
@@ -2496,8 +2735,8 @@ namespace SwiftClean
                 Foreground = new SolidColorBrush(Color.FromRgb(0x44, 0x40, 0x3C)),
                 Margin = new Thickness(2, 0, 0, 8)
             };
-            Grid.SetRow(quadHead, 3);
-            col.Children.Add(quadHead);
+            Grid.SetRow(_txtQuadSectionHead, 3);
+            col.Children.Add(_txtQuadSectionHead);
 
             // 5. 2×2 黑曜微光四宫格 (复刻参考图左下 Last transactions 2×2 深色卡片)
             UniformGrid quadGrid = new UniformGrid { Rows = 2, Columns = 2, VerticalAlignment = VerticalAlignment.Top };
@@ -2522,11 +2761,18 @@ namespace SwiftClean
             };
             AttachDarkHoverTip(
                 _scanOrbBtn,
-                "全盘多线程体检扫描",
-                "点击启动 C: 盘开源白名单、重复大文件雷达与跨卷存储迁移全链路扫描（粒子高速顺时针涡流旋转）");
+                "全盘极速扫描与空间分析（运行中再次点击即停止）",
+                "空闲时点击启动扫描或数据盘分析；旋转运行中再次点击即可随时中断并保留已检出结果。");
             _scanOrbBtn.ScanRequested += delegate
             {
-                TriggerScanAsync(_currentScope, _currentScope == ExecutionScope.SandboxTargetRange);
+                if (string.Equals(_activeNavPage, "STAGNANT", StringComparison.Ordinal))
+                    TriggerStagnantScanAsync(_stagnantDriveKey);
+                else
+                    TriggerScanAsync(_currentScope, _currentScope == ExecutionScope.SandboxTargetRange);
+            };
+            _scanOrbBtn.CancelRequested += delegate
+            {
+                RequestCancelActiveScanOrAnalysis();
             };
             orbHost.Children.Add(_scanOrbBtn);
             Grid.SetRow(orbHost, 5);
@@ -2537,9 +2783,10 @@ namespace SwiftClean
 
         private Border CreateStoneGradePill(string gradeKey, string label, bool isDefault)
         {
+            int pillIndex = _gradePills.Count;
             Border pill = new Border
             {
-                Tag = gradeKey,
+                Tag = pillIndex,
                 CornerRadius = new CornerRadius(12),
                 Padding = new Thickness(9, 5, 9, 5),
                 Margin = new Thickness(0, 0, 5, 0),
@@ -2557,10 +2804,26 @@ namespace SwiftClean
             pill.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
-                _activeNavPage = "CLEAN";
-                _activeGradeFilter = gradeKey;
-                RefreshGradePillVisuals();
-                RebuildWorkbenchList();
+                if (string.Equals(_activeNavPage, "STAGNANT", StringComparison.Ordinal))
+                {
+                    if (pillIndex >= 0 && pillIndex < StagPillKeys.Length)
+                    {
+                        _activeStagnantQuadFilter = "";
+                        _stagnantFilter = StagPillKeys[pillIndex];
+                        RefreshGradePillVisuals();
+                        RefreshQuadrantTileBorders();
+                        RebuildWorkbenchList();
+                    }
+                }
+                else
+                {
+                    if (pillIndex >= 0 && pillIndex < CleanPillKeys.Length)
+                    {
+                        _activeGradeFilter = CleanPillKeys[pillIndex];
+                        RefreshGradePillVisuals();
+                        SwitchNavPage("CLEAN");
+                    }
+                }
             };
             _gradePills.Add(pill);
             return pill;
@@ -2568,14 +2831,25 @@ namespace SwiftClean
 
         private void RefreshGradePillVisuals()
         {
+            bool isStag = string.Equals(_activeNavPage, "STAGNANT", StringComparison.Ordinal);
             for (int i = 0; i < _gradePills.Count; i++)
             {
                 Border p = _gradePills[i];
-                bool on = string.Equals(p.Tag as string, _activeGradeFilter, StringComparison.Ordinal);
+                string expectedKey = isStag
+                    ? (i < StagPillKeys.Length ? StagPillKeys[i] : "")
+                    : (i < CleanPillKeys.Length ? CleanPillKeys[i] : "");
+                string expectedLabel = isStag
+                    ? (i < StagPillLabels.Length ? StagPillLabels[i] : "")
+                    : (i < CleanPillLabels.Length ? CleanPillLabels[i] : "");
+                bool on = isStag
+                    ? (string.IsNullOrEmpty(_activeStagnantQuadFilter) && string.Equals(_stagnantFilter, expectedKey, StringComparison.Ordinal))
+                    : string.Equals(_activeGradeFilter, expectedKey, StringComparison.Ordinal);
+
                 p.Background = on ? Brushes.White : new SolidColorBrush(Color.FromArgb(120, 0xFF, 0xFF, 0xFF));
                 TextBlock tb = p.Child as TextBlock;
                 if (tb != null)
                 {
+                    tb.Text = expectedLabel;
                     tb.FontWeight = on ? FontWeights.SemiBold : FontWeights.Normal;
                     tb.Foreground = on ? BrInkPrimary : new SolidColorBrush(Color.FromRgb(0x57, 0x53, 0x4E));
                 }
@@ -2616,6 +2890,7 @@ namespace SwiftClean
                 FontWeight = FontWeights.Medium,
                 Foreground = new SolidColorBrush(Color.FromRgb(0xE4, 0xE4, 0xE7))
             };
+            _quadTitles[index] = tbTitle;
             Grid.SetRow(tbTitle, 0);
             g.Children.Add(tbTitle);
 
@@ -2647,19 +2922,68 @@ namespace SwiftClean
             tile.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
-                _activeQuadrantFilter = (_activeQuadrantFilter == quadKey) ? "" : quadKey;
-                for (int k = 0; k < _quadTiles.Length; k++)
+                if (string.Equals(_activeNavPage, "STAGNANT", StringComparison.Ordinal))
                 {
-                    if (_quadTiles[k] != null)
-                        _quadTiles[k].BorderBrush = (string.Equals(_quadTiles[k].Tag as string, _activeQuadrantFilter, StringComparison.Ordinal))
-                            ? BrCrimson
-                            : Brushes.Transparent;
+                    string targetStagQuad = index < StagQuadKeys.Length ? StagQuadKeys[index] : "";
+                    if (index == 3 && _stagnantReport != null && _stagnantReport.TreasureHintCount == 0 &&
+                        _stagnantReport.WhitelistEntries != null && _stagnantReport.WhitelistEntries.Count > 0)
+                    {
+                        if (_stagnantFilter == "WHITELIST")
+                        {
+                            _stagnantFilter = "ALL";
+                            _activeStagnantQuadFilter = "";
+                        }
+                        else
+                        {
+                            _stagnantFilter = "WHITELIST";
+                            _activeStagnantQuadFilter = "STAG_SAFE";
+                        }
+                    }
+                    else
+                    {
+                        _stagnantFilter = "ALL";
+                        _activeStagnantQuadFilter = (_activeStagnantQuadFilter == targetStagQuad) ? "" : targetStagQuad;
+                    }
+                    RefreshGradePillVisuals();
+                    RefreshQuadrantTileBorders();
+                    RebuildWorkbenchList();
                 }
-                SwitchNavPage("CLEAN");
+                else
+                {
+                    _activeQuadrantFilter = (_activeQuadrantFilter == quadKey) ? "" : quadKey;
+                    RefreshQuadrantTileBorders();
+                    SwitchNavPage("CLEAN");
+                }
             };
 
             _quadTiles[index] = tile;
             return tile;
+        }
+
+        private void RefreshQuadrantTileBorders()
+        {
+            bool isStag = string.Equals(_activeNavPage, "STAGNANT", StringComparison.Ordinal);
+            for (int k = 0; k < _quadTiles.Length; k++)
+            {
+                if (_quadTiles[k] == null) continue;
+                bool active = isStag
+                    ? string.Equals(StagQuadKeys[k], _activeStagnantQuadFilter, StringComparison.Ordinal)
+                    : string.Equals(CleanQuadKeys[k], _activeQuadrantFilter, StringComparison.Ordinal);
+                _quadTiles[k].BorderBrush = active ? BrCrimson : Brushes.Transparent;
+            }
+        }
+
+        private static string ClassifyStagnantQuadrantKey(StagnantItem it)
+        {
+            if (it == null) return "STAG_COLD";
+            if (it.IsAutoTreasure || it.Tier == StagnantTier.TreasureHint)
+                return "STAG_SAFE";
+            if (string.Equals(it.CategoryBadge, "闲置工程依赖", StringComparison.Ordinal) ||
+                string.Equals(it.CategoryBadge, "死工程构建壳", StringComparison.Ordinal))
+                return "STAG_DEV";
+            if (it.Tier == StagnantTier.HighRedundant)
+                return "STAG_PACK";
+            return "STAG_COLD";
         }
 
         /// <summary>
@@ -2851,7 +3175,7 @@ namespace SwiftClean
                 Foreground = BrInkPrimary,
                 Text = ""
             };
-            TextBlock placeholder = new TextBlock
+            _txtSearchPlaceholder = new TextBlock
             {
                 Text = "搜索清理项或路径...",
                 FontSize = 12.2,
@@ -2863,12 +3187,12 @@ namespace SwiftClean
             _searchBox.TextChanged += delegate
             {
                 _searchKeyword = (_searchBox.Text ?? "").Trim();
-                placeholder.Visibility = string.IsNullOrEmpty(_searchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+                _txtSearchPlaceholder.Visibility = string.IsNullOrEmpty(_searchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
                 RebuildWorkbenchList();
             };
             Grid.SetColumn(_searchBox, 1);
-            Grid.SetColumn(placeholder, 1);
-            sg.Children.Add(placeholder);
+            Grid.SetColumn(_txtSearchPlaceholder, 1);
+            sg.Children.Add(_txtSearchPlaceholder);
             sg.Children.Add(_searchBox);
             searchPill.Child = sg;
             Grid.SetColumn(searchPill, 1);
@@ -2880,7 +3204,7 @@ namespace SwiftClean
             Grid.SetColumn(dragSpacer, 2);
             top.Children.Add(dragSpacer);
 
-            // 右侧：实机 C: 盘 / 演练靶场 双态胶囊 + 窗口控制键
+            // 右侧：C: 系统盘清理 / 数据盘空间分析 双态胶囊 + 窗口控制键
             StackPanel rightTools = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
             Border scopeWrap = new Border
@@ -2911,23 +3235,27 @@ namespace SwiftClean
             });
             _txtScopeLive = new TextBlock
             {
-                Text = "实机 C: 盘",
-                FontSize = 11.8,
+                Text = "C: 系统盘清理",
+                FontSize = 11.6,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = Brushes.White,
                 VerticalAlignment = VerticalAlignment.Center
             };
             liveInner.Children.Add(_txtScopeLive);
             _btnScopeLive.Child = liveInner;
+            AttachDarkHoverTip(
+                _btnScopeLive,
+                "C: 系统盘共识清理",
+                "基于多源开源白名单与 9 重反向防误删门禁，极速清理浏览器/系统/研发纯缓存，支持跨盘后悔舱撤回。");
             _btnScopeLive.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
                 if (_currentScope != ExecutionScope.LiveAuthorized)
                 {
                     _currentScope = ExecutionScope.LiveAuthorized;
-                    RefreshScopeSwitchVisuals();
                     TriggerScanAsync(ExecutionScope.LiveAuthorized, false);
                 }
+                SwitchNavPage("CLEAN");
             };
 
             _btnScopeSandbox = new Border
@@ -2937,57 +3265,38 @@ namespace SwiftClean
                 Background = Brushes.Transparent,
                 Cursor = Cursors.Hand
             };
+            StackPanel stagInner = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            stagInner.Children.Add(new Border
+            {
+                Width = 6,
+                Height = 6,
+                CornerRadius = new CornerRadius(3),
+                Background = Freeze(new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B))),
+                Margin = new Thickness(0, 0, 6, 0)
+            });
             _txtScopeSandbox = new TextBlock
             {
-                Text = "演练靶场",
-                FontSize = 11.8,
+                Text = DataDriveStagnantEngine.GetTopCapsuleDriveLabel(),
+                FontSize = 11.6,
                 Foreground = BrInkSecondary,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            _btnScopeSandbox.Child = _txtScopeSandbox;
+            stagInner.Children.Add(_txtScopeSandbox);
+            _btnScopeSandbox.Child = stagInner;
+            AttachDarkHoverTip(
+                _btnScopeSandbox,
+                "非系统盘空间分析与白名单守护",
+                "只读透视其他盘长期不用的旧安装包、解压双份包与冷大文件；重要原稿一键打标加入白名单，后续永不打扰。");
             _btnScopeSandbox.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
-                if (_currentScope != ExecutionScope.SandboxTargetRange)
-                {
-                    _currentScope = ExecutionScope.SandboxTargetRange;
-                    RefreshScopeSwitchVisuals();
-                    TriggerScanAsync(ExecutionScope.SandboxTargetRange, false);
-                }
+                SwitchNavPage("STAGNANT");
             };
 
             scopeRow.Children.Add(_btnScopeLive);
             scopeRow.Children.Add(_btnScopeSandbox);
             scopeWrap.Child = scopeRow;
 
-            _btnCancelScan = new Border
-            {
-                Height = 28,
-                CornerRadius = new CornerRadius(14),
-                Background = BrCrimsonSoft,
-                BorderBrush = BrCrimson,
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(11, 0, 11, 0),
-                Margin = new Thickness(0, 0, 8, 0),
-                Cursor = Cursors.Hand,
-                Visibility = Visibility.Collapsed
-            };
-            _btnCancelScan.Child = new TextBlock
-            {
-                Text = "✕ 取消扫描",
-                FontSize = 11.4,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = BrCrimson,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            _btnCancelScan.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
-            {
-                e.Handled = true;
-                _engine.RequestCancelScan();
-                _btnCancelScan.Visibility = Visibility.Collapsed;
-                if (_txtHeroSubCaption != null)
-                    _txtHeroSubCaption.Text = "正在收尾并保留已检出项...";
-            };
             _btnTopUpdatePill = new Border
             {
                 Height = 28,
@@ -3015,7 +3324,6 @@ namespace SwiftClean
                 PromptAndExecuteSelfUpdate(_pendingUpdateInfo);
             };
             rightTools.Children.Add(_btnTopUpdatePill);
-            rightTools.Children.Add(_btnCancelScan);
             rightTools.Children.Add(scopeWrap);
 
             Border btnMin = MakeWindowBtn("M 5.5,10 H 14.5", false);
@@ -3044,14 +3352,16 @@ namespace SwiftClean
 
         private void RefreshScopeSwitchVisuals()
         {
-            bool isLive = (_currentScope != ExecutionScope.SandboxTargetRange);
-            _btnScopeLive.Background = isLive ? BrInkPrimary : Brushes.Transparent;
-            _txtScopeLive.Foreground = isLive ? Brushes.White : BrInkSecondary;
-            _txtScopeLive.FontWeight = isLive ? FontWeights.SemiBold : FontWeights.Normal;
+            if (_btnScopeLive == null || _btnScopeSandbox == null) return;
+            bool isStagnantMode = string.Equals(_activeNavPage, "STAGNANT", StringComparison.Ordinal);
 
-            _btnScopeSandbox.Background = !isLive ? BrInkPrimary : Brushes.Transparent;
-            _txtScopeSandbox.Foreground = !isLive ? Brushes.White : BrInkSecondary;
-            _txtScopeSandbox.FontWeight = !isLive ? FontWeights.SemiBold : FontWeights.Normal;
+            _btnScopeLive.Background = !isStagnantMode ? BrInkPrimary : Brushes.Transparent;
+            _txtScopeLive.Foreground = !isStagnantMode ? Brushes.White : BrInkSecondary;
+            _txtScopeLive.FontWeight = !isStagnantMode ? FontWeights.SemiBold : FontWeights.Normal;
+
+            _btnScopeSandbox.Background = isStagnantMode ? BrInkPrimary : Brushes.Transparent;
+            _txtScopeSandbox.Foreground = isStagnantMode ? Brushes.White : BrInkSecondary;
+            _txtScopeSandbox.FontWeight = isStagnantMode ? FontWeights.SemiBold : FontWeights.Normal;
         }
 
         private Border MakeWindowBtn(string geom, bool isClose)
@@ -3475,18 +3785,29 @@ namespace SwiftClean
             }
         }
 
+        public void RequestCancelActiveScanOrAnalysis()
+        {
+            _engine.RequestCancelScan();
+            if (_isScanning && _txtHeroSubCaption != null)
+            {
+                _txtHeroSubCaption.Text = "正在停止扫描并保留已检出项...";
+            }
+            if (_isScanningStagnant)
+            {
+                _stagnantToastText = "已停止深度分析 · 当前展示已检出的大文件参考";
+            }
+        }
+
         private void TriggerScanAsync(ExecutionScope scope, bool reseedSandbox)
         {
             if (_isScanning) return;
             _isScanning = true;
             if (_scanOrbBtn != null)
                 _scanOrbBtn.SetScanning(true);
-            if (_btnCancelScan != null)
-                _btnCancelScan.Visibility = Visibility.Visible;
 
             _txtHeroSubCaption.Text = scope == ExecutionScope.SandboxTargetRange
-                ? "正在扫描隔离演练靶场..."
-                : "正在多线程扫描本机 C: 盘全量开源白名单...";
+                ? "正在扫描隔离演练靶场（再次点击左下角旋转球可停止）..."
+                : "正在多线程扫描本机 C: 盘白名单（再次点击旋转球可停止）...";
 
             Stopwatch spinWatch = Stopwatch.StartNew();
             Task.Run(delegate
@@ -3510,11 +3831,9 @@ namespace SwiftClean
                     _isScanning = false;
                     if (_scanOrbBtn != null)
                         _scanOrbBtn.SetScanning(false);
-                    if (_btnCancelScan != null)
-                        _btnCancelScan.Visibility = Visibility.Collapsed;
                     ApplyScanReport(rep);
                     if (wasCancelled && _txtHeroSubCaption != null)
-                        _txtHeroSubCaption.Text = "已按需取消深度扫描 · 当前展示已检出的安全白名单项";
+                        _txtHeroSubCaption.Text = "已停止深度扫描 · 当前展示已检出的安全白名单项";
                 }));
             });
         }
@@ -3522,8 +3841,9 @@ namespace SwiftClean
         public void RunSynchronousScan(ExecutionScope scope)
         {
             _currentScope = scope;
-            RefreshScopeSwitchVisuals();
             ScanReport rep = _engine.Scan(scope, CleanEngine.GetDefaultSandboxRangeRoot());
+            _currentReport = rep;
+            SwitchNavPage("CLEAN");
             ApplyScanReport(rep);
         }
 
@@ -3539,9 +3859,131 @@ namespace SwiftClean
             UpdateSelectedScoreText();
         }
 
+        private void SyncMiddleStoneOverviewForStagnant()
+        {
+            if (_scanOrbBtn != null)
+                _scanOrbBtn.SetStagnantMode(true);
+            if (_txtSearchPlaceholder != null)
+                _txtSearchPlaceholder.Text = "搜索数据盘文件名、标签或路径...";
+            if (_txtQuadSectionHead != null)
+                _txtQuadSectionHead.Text = "空间占用分布 (点击单筛)";
+
+            RefreshGradePillVisuals();
+            RefreshQuadrantTileBorders();
+
+            for (int i = 0; i < 4; i++)
+            {
+                if (_quadTitles[i] != null)
+                    _quadTitles[i].Text = StagQuadTitles[i];
+            }
+
+            long packBytes = 0L, devBytes = 0L, coldBytes = 0L, safeBytes = 0L;
+            int packCnt = 0, devCnt = 0, coldCnt = 0, safeCnt = 0;
+            int wlCnt = 0;
+
+            if (_stagnantReport != null)
+            {
+                if (_stagnantReport.WhitelistEntries != null)
+                    wlCnt = _stagnantReport.WhitelistEntries.Count;
+
+                for (int i = 0; i < _stagnantReport.Items.Count; i++)
+                {
+                    StagnantItem it = _stagnantReport.Items[i];
+                    if (it.IsRemoved) continue;
+                    string qk = ClassifyStagnantQuadrantKey(it);
+                    if (qk == "STAG_PACK") { packCnt++; packBytes += it.Bytes; }
+                    else if (qk == "STAG_DEV") { devCnt++; devBytes += it.Bytes; }
+                    else if (qk == "STAG_SAFE") { safeCnt++; safeBytes += it.Bytes; }
+                    else { coldCnt++; coldBytes += it.Bytes; }
+                }
+            }
+            else
+            {
+                try { wlCnt = StagnantTagStore.LoadEntries(_stagnantTestWhitelistPath).Count; } catch { }
+            }
+
+            if (_quadValues[0] != null) _quadValues[0].Text = ByteFormatter.Format(packBytes);
+            if (_quadCounts[0] != null) _quadCounts[0].Text = packCnt > 0 ? (packCnt + " 项 · 双份包 / 旧安装包") : "双份压缩包 / 旧安装包";
+
+            if (_quadValues[1] != null) _quadValues[1].Text = ByteFormatter.Format(devBytes);
+            if (_quadCounts[1] != null) _quadCounts[1].Text = devCnt > 0 ? (devCnt + " 项 · node_modules / 编译包") : "90天+ node_modules / 编译包";
+
+            if (_quadValues[2] != null) _quadValues[2].Text = ByteFormatter.Format(coldBytes);
+            if (_quadCounts[2] != null) _quadCounts[2].Text = coldCnt > 0 ? (coldCnt + " 项 · 半年~2年+未动") : "半年至2年以上未修改大项";
+
+            if (_quadValues[3] != null)
+                _quadValues[3].Text = safeBytes > 0L ? ByteFormatter.Format(safeBytes) : (wlCnt + " 项免扰");
+            if (_quadCounts[3] != null)
+                _quadCounts[3].Text = string.Format("白名单 {0} · 原稿保护 {1}", wlCnt, safeCnt);
+
+            List<DataDriveTargetInfo> dTargets = (_stagnantReport != null && _stagnantReport.AvailableTargets != null && _stagnantReport.AvailableTargets.Count > 0)
+                ? _stagnantReport.AvailableTargets
+                : DataDriveStagnantEngine.DiscoverTargetDrives();
+            long dataTotal = 0L;
+            long dataFree = 0L;
+            string cardLabel = DataDriveStagnantEngine.GetTopCapsuleDriveLabel()
+                .Replace(" 盘空间分析", "")
+                .Replace(" 空间分析", "")
+                .Replace("冷文件分析", "本机冷文件");
+            for (int i = 0; i < dTargets.Count; i++)
+            {
+                if (_stagnantDriveKey == "ALL" || _stagnantDriveKey == "SINGLE_C_USER" || string.Equals(dTargets[i].Key, _stagnantDriveKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    dataTotal += Math.Max(0L, dTargets[i].TotalBytes);
+                    dataFree += Math.Max(0L, dTargets[i].FreeBytes);
+                    if (_stagnantDriveKey != "ALL" && !string.IsNullOrEmpty(dTargets[i].Title))
+                        cardLabel = dTargets[i].Title.Replace(" 盘", "");
+                }
+            }
+            if (dataTotal > 0L)
+            {
+                long dataUsed = Math.Max(0L, dataTotal - dataFree);
+                double dataPct = (double)dataUsed / (double)dataTotal * 100.0;
+                long stagPotential = _stagnantReport != null ? (_stagnantReport.HighRedundantBytes + _stagnantReport.ColdAssetBytes) : 0L;
+                double dBarW = Math.Max(14.0, Math.Min(236.0, (dataPct / 100.0) * 236.0));
+                double dSaveW = stagPotential > 0L ? Math.Max(5.0, Math.Min(dBarW - 8.0, ((double)stagPotential / (double)dataTotal) * 236.0)) : 0.0;
+
+                if (_txtDriveCardTitle != null)
+                    _txtDriveCardTitle.Text = "数据盘空间 (" + cardLabel + ")";
+                _txtDriveFreeBig.Text = ByteFormatter.Format(dataFree) + " 可用";
+                _txtDriveUsedPct.Text = string.Format("已用 {0:F1}%", dataPct);
+                _barDriveFill.Width = Math.Max(8.0, dBarW - dSaveW);
+                _barDriveFill.CornerRadius = dSaveW > 0.5 ? new CornerRadius(2.5, 0, 0, 2.5) : new CornerRadius(2.5);
+                _barDriveForecast.Width = dSaveW;
+                _txtDriveMeta.Text = _stagnantReport != null
+                    ? string.Format("共 {0} · 检出 {1} · 白名单 {2} 项", ByteFormatter.Format(dataTotal), ByteFormatter.Format(stagPotential), wlCnt)
+                    : string.Format("共 {0} · 正在极速分析大文件...", ByteFormatter.Format(dataTotal));
+            }
+        }
+
         private void UpdateDriveAndSummaryVisuals()
         {
-            if (_currentReport == null) return;
+            bool isStagMode = string.Equals(_activeNavPage, "STAGNANT", StringComparison.Ordinal);
+            if (!isStagMode)
+            {
+                if (_scanOrbBtn != null)
+                    _scanOrbBtn.SetStagnantMode(false);
+                if (_txtSearchPlaceholder != null)
+                    _txtSearchPlaceholder.Text = "搜索清理项或路径...";
+                if (_txtQuadSectionHead != null)
+                    _txtQuadSectionHead.Text = "四象限来源分布 (点击单筛)";
+                RefreshGradePillVisuals();
+                RefreshQuadrantTileBorders();
+                for (int i = 0; i < 4; i++)
+                {
+                    if (_quadTitles[i] != null)
+                        _quadTitles[i].Text = CleanQuadTitles[i];
+                    if (_quadCounts[i] != null)
+                        _quadCounts[i].Text = CleanQuadSubs[i];
+                }
+            }
+
+            if (_currentReport == null)
+            {
+                if (isStagMode)
+                    SyncMiddleStoneOverviewForStagnant();
+                return;
+            }
 
             long total = Math.Max(1L, _currentReport.DriveTotalBytes);
             long free = Math.Max(0L, _currentReport.DriveFreeBytes);
@@ -3567,6 +4009,8 @@ namespace SwiftClean
 
             long qSysBrw = 0, qPkgWof = 0, qImInst = 0, qIde = 0;
             long[] domainBytes = new long[7]; // SYS, BRW, PKG, IDE, IM, INST, WOF
+
+            int qSysCnt = 0, qPkgCnt = 0, qImCnt = 0, qIdeCnt = 0;
 
             for (int i = 0; i < _currentReport.Candidates.Count; i++)
             {
@@ -3596,20 +4040,27 @@ namespace SwiftClean
 
                 switch (c.DomainKey)
                 {
-                    case "SYS": domainBytes[0] += b; qSysBrw += b; break;
-                    case "BRW": domainBytes[1] += b; qSysBrw += b; break;
-                    case "PKG": domainBytes[2] += b; qPkgWof += b; break;
-                    case "IDE": domainBytes[3] += b; qIde += b; break;
-                    case "IM":  domainBytes[4] += b; qImInst += b; break;
-                    case "INST": domainBytes[5] += b; qImInst += b; break;
-                    case "WOF": domainBytes[6] += b; qPkgWof += b; break;
+                    case "SYS": domainBytes[0] += b; qSysBrw += b; qSysCnt++; break;
+                    case "BRW": domainBytes[1] += b; qSysBrw += b; qSysCnt++; break;
+                    case "PKG": domainBytes[2] += b; qPkgWof += b; qPkgCnt++; break;
+                    case "IDE": domainBytes[3] += b; qIde += b; qIdeCnt++; break;
+                    case "IM":  domainBytes[4] += b; qImInst += b; qImCnt++; break;
+                    case "INST": domainBytes[5] += b; qImInst += b; qImCnt++; break;
+                    case "WOF": domainBytes[6] += b; qPkgWof += b; qPkgCnt++; break;
                 }
             }
 
-            _quadValues[0].Text = ByteFormatter.Format(qSysBrw);
-            _quadValues[1].Text = ByteFormatter.Format(qPkgWof);
-            _quadValues[2].Text = ByteFormatter.Format(qImInst);
-            _quadValues[3].Text = ByteFormatter.Format(qIde);
+            if (!isStagMode)
+            {
+                _quadValues[0].Text = ByteFormatter.Format(qSysBrw);
+                _quadValues[1].Text = ByteFormatter.Format(qPkgWof);
+                _quadValues[2].Text = ByteFormatter.Format(qImInst);
+                _quadValues[3].Text = ByteFormatter.Format(qIde);
+                _quadCounts[0].Text = qSysCnt > 0 ? (qSysCnt + " 项 · Temp / 更新 / 缓存") : CleanQuadSubs[0];
+                _quadCounts[1].Text = qPkgCnt > 0 ? (qPkgCnt + " 项 · npm / 构建 / WOF") : CleanQuadSubs[1];
+                _quadCounts[2].Text = qImCnt > 0 ? (qImCnt + " 项 · 飞书升级包 / 旧安装包") : CleanQuadSubs[2];
+                _quadCounts[3].Text = qIdeCnt > 0 ? (qIdeCnt + " 项 · VS Code / 历史快照") : CleanQuadSubs[3];
+            }
 
             long maxBar = 1;
             for (int i = 0; i < 7; i++)
@@ -3622,7 +4073,10 @@ namespace SwiftClean
                 _chartBars[i].Background = domainBytes[i] > 0 ? BrCrimson : new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xD8));
             }
 
-            // 双段式 C 盘容量预测进度条（实红 = 清理后剩余占用，琥珀金 = 即将腾出空间）
+            // 双段式磁盘容量进度条：当切换到「数据盘呆滞盘点」时，左侧全部概览组件同步展示数据盘实时容量、胶囊与四象限分布
+            if (_txtDriveCardTitle != null)
+                _txtDriveCardTitle.Text = "Windows 系统盘 (C:)";
+
             long postUsed = Math.Max(0L, used - selectedBytes);
             double postPct = (double)postUsed / (double)total * 100.0;
             double totalBarW = Math.Max(14.0, Math.Min(236.0, (pct / 100.0) * 236.0));
@@ -3633,6 +4087,11 @@ namespace SwiftClean
             _txtDriveUsedPct.Text = selectedBytes > 104857600L
                 ? string.Format("已用 {0:F1}% → {1:F1}%", pct, postPct)
                 : string.Format("已用 {0:F1}%", pct);
+
+            if (isStagMode)
+            {
+                SyncMiddleStoneOverviewForStagnant();
+            }
 
             _txtHeroSelectedBig.Text = ByteFormatter.Format(selectedBytes);
             _txtHeroSubCaption.Text = string.Format(
@@ -3697,8 +4156,16 @@ namespace SwiftClean
         private void RebuildWorkbenchList()
         {
             HideClickDetailCard();
-            if (_listHost == null || _currentReport == null) return;
+            if (_listHost == null) return;
             _listHost.Children.Clear();
+
+            if (_activeNavPage == "STAGNANT")
+            {
+                BuildStagnantAuditView();
+                return;
+            }
+
+            if (_currentReport == null) return;
 
             if (_activeNavPage == "RADAR")
             {
@@ -4261,6 +4728,1187 @@ namespace SwiftClean
 
             drawer.Child = col;
             return drawer;
+        }
+
+        private void TriggerStagnantScanAsync(string driveKey)
+        {
+            if (_isScanningStagnant) return;
+            _isScanningStagnant = true;
+            _stagnantDriveKey = string.IsNullOrEmpty(driveKey) ? "ALL" : driveKey;
+
+            if (_scanOrbBtn != null)
+                _scanOrbBtn.SetScanning(true);
+
+            RebuildWorkbenchList();
+            UpdateDriveAndSummaryVisuals();
+
+            string targetKey = _stagnantDriveKey;
+            string customRoot = _stagnantTestRoot;
+            string customWl = _stagnantTestWhitelistPath;
+            Stopwatch spinWatch = Stopwatch.StartNew();
+
+            Task.Run(delegate
+            {
+                StagnantScanReport rep = DataDriveStagnantEngine.Scan(targetKey, customRoot, customWl);
+                bool wasCancelled = Win32Native.ScanCancelRequested;
+                long elapsedMs = spinWatch.ElapsedMilliseconds;
+                if (!wasCancelled && elapsedMs < 560)
+                {
+                    Thread.Sleep((int)(560 - elapsedMs));
+                }
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _isScanningStagnant = false;
+                    _stagnantReport = rep;
+                    _stagnantDriveKey = rep.SelectedDriveKey;
+                    if (_scanOrbBtn != null)
+                        _scanOrbBtn.SetScanning(false);
+                    if (wasCancelled)
+                        _stagnantToastText = "已停止深度分析 · 当前展示已检出的大文件参考";
+
+                    UpdateDriveAndSummaryVisuals();
+                    if (string.Equals(_activeNavPage, "STAGNANT", StringComparison.Ordinal))
+                        RebuildWorkbenchList();
+                }));
+            });
+        }
+
+        public void RunSynchronousStagnantScan(string driveKey, string customTestRoot, string customWhitelistPath)
+        {
+            _stagnantDriveKey = string.IsNullOrEmpty(driveKey) ? "ALL" : driveKey;
+            _stagnantTestRoot = customTestRoot;
+            _stagnantTestWhitelistPath = customWhitelistPath;
+            _stagnantReport = DataDriveStagnantEngine.Scan(_stagnantDriveKey, customTestRoot, customWhitelistPath);
+            _stagnantDriveKey = _stagnantReport.SelectedDriveKey;
+            SwitchNavPage("STAGNANT");
+        }
+
+        public void SetOrbScanningStateForTest(bool scanning, bool nonCMode)
+        {
+            if (nonCMode)
+            {
+                _activeNavPage = "STAGNANT";
+                _isScanningStagnant = scanning;
+                if (_scanOrbBtn != null)
+                {
+                    _scanOrbBtn.SetStagnantMode(true);
+                    _scanOrbBtn.SetScanning(scanning);
+                }
+            }
+            else
+            {
+                _activeNavPage = "CLEAN";
+                _isScanning = scanning;
+                if (_scanOrbBtn != null)
+                {
+                    _scanOrbBtn.SetStagnantMode(false);
+                    _scanOrbBtn.SetScanning(scanning);
+                }
+            }
+        }
+
+        public void SimulateOrbClickForTest()
+        {
+            if (_scanOrbBtn != null)
+                _scanOrbBtn.HandleOrbActivation();
+        }
+
+        public string GetOrbCaptionForTest()
+        {
+            return _scanOrbBtn != null ? _scanOrbBtn.GetCurrentCaptionPair() : "";
+        }
+
+        public bool IsSubPageCompactBarVisibleForTest()
+        {
+            return _subPageCompactBar != null && _subPageCompactBar.Visibility == Visibility.Visible;
+        }
+
+        public string GetMiddleTileTitleForTest(int idx)
+        {
+            return (idx >= 0 && idx < 4 && _quadTitles[idx] != null) ? (_quadTitles[idx].Text ?? "") : "";
+        }
+
+        public string GetMiddleTileValueForTest(int idx)
+        {
+            return (idx >= 0 && idx < 4 && _quadValues[idx] != null) ? (_quadValues[idx].Text ?? "") : "";
+        }
+
+        public string GetMiddleSectionHeaderForTest()
+        {
+            return _txtQuadSectionHead != null ? (_txtQuadSectionHead.Text ?? "") : "";
+        }
+
+        public string GetMiddlePillLabelForTest(int idx)
+        {
+            if (idx < 0 || idx >= _gradePills.Count) return "";
+            TextBlock tb = _gradePills[idx].Child as TextBlock;
+            return tb != null ? (tb.Text ?? "") : "";
+        }
+
+        public void SimulateMiddleTileClickForTest(int idx)
+        {
+            if (idx < 0 || idx >= 4) return;
+            if (string.Equals(_activeNavPage, "STAGNANT", StringComparison.Ordinal))
+            {
+                string targetKey = StagQuadKeys[idx];
+                _activeStagnantQuadFilter = string.Equals(_activeStagnantQuadFilter, targetKey, StringComparison.Ordinal) ? "" : targetKey;
+                if (_activeStagnantQuadFilter == "STAG_SAFE" && _stagnantFilter == "WHITELIST")
+                    _stagnantFilter = "ALL";
+                RefreshQuadrantTileBorders();
+                RefreshGradePillVisuals();
+                RebuildWorkbenchList();
+            }
+            else
+            {
+                string targetKey = CleanQuadKeys[idx];
+                _activeQuadrantFilter = string.Equals(_activeQuadrantFilter, targetKey, StringComparison.Ordinal) ? "" : targetKey;
+                RefreshQuadrantTileBorders();
+                RebuildWorkbenchList();
+            }
+        }
+
+        public void SimulateMiddlePillClickForTest(int idx)
+        {
+            if (idx < 0 || idx >= 5) return;
+            if (string.Equals(_activeNavPage, "STAGNANT", StringComparison.Ordinal))
+            {
+                _stagnantFilter = StagPillKeys[idx];
+                _activeStagnantQuadFilter = "";
+                RefreshGradePillVisuals();
+                RefreshQuadrantTileBorders();
+                RebuildWorkbenchList();
+            }
+            else
+            {
+                _activeGradeFilter = CleanPillKeys[idx];
+                RefreshGradePillVisuals();
+                RebuildWorkbenchList();
+            }
+        }
+
+        public int CountRenderedStagnantItemRowsForTest()
+        {
+            if (_stagnantReport == null) return 0;
+            if (_stagnantFilter == "WHITELIST")
+                return _stagnantReport.WhitelistEntries != null ? _stagnantReport.WhitelistEntries.Count : 0;
+
+            int count = 0;
+            for (int i = 0; i < _stagnantReport.Items.Count; i++)
+            {
+                StagnantItem it = _stagnantReport.Items[i];
+                if (it.IsRemoved) continue;
+                if (!string.IsNullOrEmpty(_activeStagnantQuadFilter))
+                {
+                    if (!string.Equals(ClassifyStagnantQuadrantKey(it), _activeStagnantQuadFilter, StringComparison.Ordinal))
+                        continue;
+                }
+                if (_stagnantFilter == "HIGH" && it.Tier != StagnantTier.HighRedundant) continue;
+                if (_stagnantFilter == "AGE_180" && (it.IdleDays < 365 || it.IsAutoTreasure)) continue;
+                if (_stagnantFilter == "AGE_730" && (it.IdleDays < 730 || it.IsAutoTreasure)) continue;
+                if (_stagnantFilter == "TREASURE" && !(it.IsAutoTreasure || it.Tier == StagnantTier.TreasureHint)) continue;
+                count++;
+            }
+            return count;
+        }
+
+        public bool TagFirstMatchingStagnantItemForTest(string nameSubstring, string tagLabel)
+        {
+            if (_stagnantReport == null) return false;
+            for (int i = 0; i < _stagnantReport.Items.Count; i++)
+            {
+                StagnantItem it = _stagnantReport.Items[i];
+                if (it.IsRemoved) continue;
+                if ((it.Name ?? "").IndexOf(nameSubstring, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    ApplyWhitelistTagToStagnantItem(it, tagLabel);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public string CollectVisibleUiTextForTest()
+        {
+            System.Text.StringBuilder sb = new System.Text.StringBuilder(4096);
+            CollectElementVisibleTextRecursive(this.Content as DependencyObject, sb);
+            if (_scanOrbBtn != null && _scanOrbBtn.Visibility == Visibility.Visible)
+                sb.AppendLine(_scanOrbBtn.GetCurrentCaptionPair());
+            return sb.ToString();
+        }
+
+        private static void CollectElementVisibleTextRecursive(DependencyObject node, System.Text.StringBuilder sb)
+        {
+            if (node == null) return;
+            UIElement ui = node as UIElement;
+            if (ui != null && ui.Visibility != Visibility.Visible)
+                return;
+
+            TextBlock tb = node as TextBlock;
+            if (tb != null && !string.IsNullOrEmpty(tb.Text))
+                sb.AppendLine(tb.Text);
+
+            foreach (object childObj in LogicalTreeHelper.GetChildren(node))
+            {
+                DependencyObject childDep = childObj as DependencyObject;
+                if (childDep != null)
+                    CollectElementVisibleTextRecursive(childDep, sb);
+            }
+        }
+
+        private void RecalculateStagnantReportSummary()
+        {
+            if (_stagnantReport == null) return;
+            long highB = 0L, coldB = 0L, treasB = 0L;
+            int highC = 0, coldC = 0, treasC = 0;
+
+            for (int i = 0; i < _stagnantReport.Items.Count; i++)
+            {
+                StagnantItem it = _stagnantReport.Items[i];
+                if (it.IsRemoved) continue;
+                if (it.Tier == StagnantTier.HighRedundant)
+                {
+                    highC++;
+                    highB += it.Bytes;
+                }
+                else if (it.Tier == StagnantTier.ColdLargeAsset)
+                {
+                    coldC++;
+                    coldB += it.Bytes;
+                }
+                else
+                {
+                    treasC++;
+                    treasB += it.Bytes;
+                }
+            }
+
+            _stagnantReport.HighRedundantBytes = highB;
+            _stagnantReport.HighRedundantCount = highC;
+            _stagnantReport.ColdAssetBytes = coldB;
+            _stagnantReport.ColdAssetCount = coldC;
+            _stagnantReport.TreasureHintBytes = treasB;
+            _stagnantReport.TreasureHintCount = treasC;
+            _stagnantReport.WhitelistEntries = StagnantTagStore.LoadEntries(_stagnantTestWhitelistPath);
+        }
+
+        private void ApplyWhitelistTagToStagnantItem(StagnantItem item, string tagLabel)
+        {
+            if (item == null) return;
+            string cleanTag = string.IsNullOrEmpty(tagLabel) ? "重要文件" : tagLabel.Trim();
+            StagnantTagStore.AddOrUpdateTag(item.FullPath, cleanTag, item.Bytes, item.IsDirectory, _stagnantTestWhitelistPath);
+            item.IsRemoved = true;
+
+            // 若打标的是文件夹，顺带把其下任何子项一并从当前待审视图静默移出
+            if (item.IsDirectory && _stagnantReport != null)
+            {
+                string prefix = StagnantTagStore.NormalizePathKey(item.FullPath).TrimEnd('\\') + "\\";
+                for (int i = 0; i < _stagnantReport.Items.Count; i++)
+                {
+                    string p = StagnantTagStore.NormalizePathKey(_stagnantReport.Items[i].FullPath);
+                    if (p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        _stagnantReport.Items[i].IsRemoved = true;
+                }
+            }
+
+            _expandedStagnantTagPath = "";
+            _stagnantToastText = string.Format("✓ 已将「{0}」标记为 [{1}] 加入白名单，后续扫描永久跳过", item.Name, cleanTag);
+            RecalculateStagnantReportSummary();
+            UpdateDriveAndSummaryVisuals();
+            RebuildWorkbenchList();
+        }
+
+        private void BuildStagnantAuditView()
+        {
+            if (_isScanningStagnant && _stagnantReport == null)
+            {
+                _txtWorkbenchHeader.Text = "数据盘空间分析 · 正在极速扫描...";
+                _txtSelectedScoreBreakdown.Foreground = BrInkSecondary;
+                _txtSelectedScoreBreakdown.Text = "再次点击左下角旋转按钮可随时停止";
+                Border scanCard = new Border
+                {
+                    CornerRadius = new CornerRadius(12),
+                    Background = BrSoftGrey,
+                    Padding = new Thickness(18, 22, 18, 22),
+                    Margin = new Thickness(0, 6, 0, 0)
+                };
+                StackPanel sp = new StackPanel();
+                sp.Children.Add(new TextBlock
+                {
+                    Text = "正在通过内核级流式枚举透视非系统盘长期未动文件...",
+                    FontSize = 12.6,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = BrInkPrimary
+                });
+                sp.Children.Add(new TextBlock
+                {
+                    Text = "自动识别解压双份压缩包、闲置工程依赖与旧安装包，并为照片影像与重要原稿自动降权保护（只读分析，绝不自动删除）。",
+                    FontSize = 11.2,
+                    Foreground = BrInkSecondary,
+                    Margin = new Thickness(0, 6, 0, 0),
+                    TextWrapping = TextWrapping.Wrap
+                });
+                scanCard.Child = sp;
+                _listHost.Children.Add(scanCard);
+                return;
+            }
+
+            if (_stagnantReport == null)
+            {
+                _txtWorkbenchHeader.Text = "数据盘空间分析";
+                _txtSelectedScoreBreakdown.Text = "";
+                return;
+            }
+
+            int wlCount = _stagnantReport.WhitelistEntries != null ? _stagnantReport.WhitelistEntries.Count : 0;
+            int totalActive = 0;
+            int cntHigh = 0;
+            int cnt1Yr = 0;
+            int cnt2Yr = 0;
+            int cntTreasure = 0;
+
+            for (int i = 0; i < _stagnantReport.Items.Count; i++)
+            {
+                StagnantItem it = _stagnantReport.Items[i];
+                if (it.IsRemoved) continue;
+                totalActive++;
+                if (it.Tier == StagnantTier.HighRedundant) cntHigh++;
+                if (it.IdleDays >= 365 && !it.IsAutoTreasure) cnt1Yr++;
+                if (it.IdleDays >= 730 && !it.IsAutoTreasure) cnt2Yr++;
+                if (it.IsAutoTreasure || it.Tier == StagnantTier.TreasureHint) cntTreasure++;
+            }
+
+            _txtWorkbenchHeader.Text = (_stagnantFilter == "WHITELIST")
+                ? string.Format("免扰白名单保护库 · {0} 项已豁免", wlCount)
+                : string.Format("{0} · {1} 项清理参考", _stagnantReport.ScopeTitle, totalActive);
+
+            _txtSelectedScoreBreakdown.Foreground = BrEmeraldText;
+            _txtSelectedScoreBreakdown.Text = !string.IsNullOrEmpty(_stagnantToastText)
+                ? ("✓ " + _stagnantToastText)
+                : string.Format(
+                    "✓ 只读安全透视（绝不自动删） · 已扫 {0:N0} 文件 · 跳过白名单 {1} 处 · {2:F2}s",
+                    _stagnantReport.ScannedFileCount,
+                    _stagnantReport.SkippedWhitelistedCount,
+                    _stagnantReport.ElapsedMs / 1000.0);
+
+            // 1. 顶部数据盘分区切换条 + 重新分析/停止按钮
+            Border topDriveBar = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = BrSoftGrey,
+                Padding = new Thickness(8, 6, 10, 6),
+                Margin = new Thickness(0, 2, 0, 8)
+            };
+            Grid dg = new Grid();
+            dg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            dg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            dg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border driveSeg = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = new SolidColorBrush(Color.FromRgb(0xE7, 0xE7, 0xEC)),
+                Padding = new Thickness(2.5)
+            };
+            StackPanel drivePills = new StackPanel { Orientation = Orientation.Horizontal };
+            if (!_stagnantReport.UsedSingleDriveFallback && _stagnantReport.AvailableTargets.Count > 1)
+            {
+                drivePills.Children.Add(CreateStagnantDrivePill("ALL", "全部数据盘"));
+            }
+            for (int i = 0; i < _stagnantReport.AvailableTargets.Count; i++)
+            {
+                DataDriveTargetInfo dt = _stagnantReport.AvailableTargets[i];
+                string lbl = dt.IsSingleDriveFallback
+                    ? dt.Title
+                    : string.Format("{0} (余 {1})", dt.Title, ByteFormatter.Format(dt.FreeBytes));
+                drivePills.Children.Add(CreateStagnantDrivePill(dt.Key, lbl));
+            }
+            driveSeg.Child = drivePills;
+            Grid.SetColumn(driveSeg, 0);
+            dg.Children.Add(driveSeg);
+
+            Border btnRescanStag = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = _isScanningStagnant ? BrSoftGrey : Brushes.White,
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xD8)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(11, 4.5, 11, 4.5),
+                Cursor = Cursors.Hand,
+                Child = new TextBlock
+                {
+                    Text = _isScanningStagnant ? "分析中..." : "↻ 重新分析",
+                    FontSize = 11.0,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = _isScanningStagnant ? BrInkSecondary : BrInkPrimary
+                }
+            };
+            btnRescanStag.MouseEnter += delegate
+            {
+                if (!_isScanningStagnant)
+                {
+                    btnRescanStag.Background = BrCrimsonSoft;
+                    btnRescanStag.BorderBrush = BrCrimson;
+                }
+            };
+            btnRescanStag.MouseLeave += delegate
+            {
+                btnRescanStag.Background = _isScanningStagnant ? BrSoftGrey : Brushes.White;
+                btnRescanStag.BorderBrush = new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xD8));
+            };
+            btnRescanStag.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                if (_isScanningStagnant)
+                {
+                    RequestCancelActiveScanOrAnalysis();
+                }
+                else
+                {
+                    _stagnantToastText = "";
+                    TriggerStagnantScanAsync(_stagnantDriveKey);
+                }
+            };
+            Grid.SetColumn(btnRescanStag, 2);
+            dg.Children.Add(btnRescanStag);
+            topDriveBar.Child = dg;
+            _listHost.Children.Add(topDriveBar);
+
+            // 2. 三张黑曜空间透视总览卡（保持与主界面黑卡完全统一的视觉语言，支持一键点选过滤）
+            UniformGrid kpiGrid = new UniformGrid { Columns = 3, Rows = 1, Margin = new Thickness(0, 0, 0, 9) };
+            kpiGrid.Children.Add(BuildStagnantDarkKpiCard(
+                "HIGH",
+                "高确信冗余文件",
+                ByteFormatter.Format(_stagnantReport.HighRedundantBytes),
+                string.Format("{0} 项 · 双份压缩包 / 闲置构建包 / 旧安装包", _stagnantReport.HighRedundantCount),
+                Color.FromRgb(0xEF, 0x3B, 0x39),
+                new Thickness(0, 0, 6, 0)));
+            kpiGrid.Children.Add(BuildStagnantDarkKpiCard(
+                "AGE_180",
+                "长期未动大文件",
+                ByteFormatter.Format(_stagnantReport.ColdAssetBytes),
+                string.Format("{0} 项 · 半年至 2 年以上未修改的大体积文件", _stagnantReport.ColdAssetCount),
+                Color.FromRgb(0xF5, 0x9E, 0x0B),
+                new Thickness(3, 0, 3, 0)));
+            kpiGrid.Children.Add(BuildStagnantDarkKpiCard(
+                "WHITELIST",
+                "免扰白名单与原稿保护",
+                wlCount + " 项已豁免",
+                string.Format("含 {0} 项重要原稿自动降权 · 点击管理", cntTreasure),
+                Color.FromRgb(0x22, 0xC5, 0x5E),
+                new Thickness(6, 0, 0, 0)));
+            _listHost.Children.Add(kpiGrid);
+
+            // 3. 空间分类细筛胶囊条
+            WrapPanel filterRow = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
+            filterRow.Children.Add(CreateStagnantFilterPill("ALL", string.Format("全部参考 ({0})", totalActive)));
+            filterRow.Children.Add(CreateStagnantFilterPill("HIGH", string.Format("高确信冗余 ({0})", cntHigh)));
+            filterRow.Children.Add(CreateStagnantFilterPill("AGE_180", string.Format("1年以上未动 ({0})", cnt1Yr)));
+            filterRow.Children.Add(CreateStagnantFilterPill("AGE_730", string.Format("2年以上未动 ({0})", cnt2Yr)));
+            filterRow.Children.Add(CreateStagnantFilterPill("TREASURE", string.Format("原稿保护 ({0})", cntTreasure)));
+            filterRow.Children.Add(CreateStagnantFilterPill("WHITELIST", string.Format("已加白名单 ({0})", wlCount)));
+            _listHost.Children.Add(filterRow);
+
+            // 4A. 白名单管理子视图
+            if (_stagnantFilter == "WHITELIST")
+            {
+                BuildStagnantWhitelistRows();
+                return;
+            }
+
+            // 4B. 呆滞建议清单视图
+            List<StagnantItem> filtered = new List<StagnantItem>();
+            long maxItemBytes = 1L;
+            for (int i = 0; i < _stagnantReport.Items.Count; i++)
+            {
+                StagnantItem it = _stagnantReport.Items[i];
+                if (it.IsRemoved) continue;
+                if (_stagnantFilter == "HIGH" && it.Tier != StagnantTier.HighRedundant) continue;
+                if (_stagnantFilter == "AGE_180" && (it.IdleDays < 365 || it.IsAutoTreasure)) continue;
+                if (_stagnantFilter == "AGE_730" && (it.IdleDays < 730 || it.IsAutoTreasure)) continue;
+                if (_stagnantFilter == "TREASURE" && !it.IsAutoTreasure && it.Tier != StagnantTier.TreasureHint) continue;
+                if (!string.IsNullOrEmpty(_activeStagnantQuadFilter) &&
+                    !string.Equals(ClassifyStagnantQuadrantKey(it), _activeStagnantQuadFilter, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(_searchKeyword))
+                {
+                    string kw = _searchKeyword.ToLowerInvariant();
+                    bool hit = (it.Name != null && it.Name.ToLowerInvariant().IndexOf(kw) >= 0) ||
+                               (it.FullPath != null && it.FullPath.ToLowerInvariant().IndexOf(kw) >= 0) ||
+                               (it.CategoryBadge != null && it.CategoryBadge.ToLowerInvariant().IndexOf(kw) >= 0);
+                    if (!hit) continue;
+                }
+
+                if (it.Bytes > maxItemBytes) maxItemBytes = it.Bytes;
+                filtered.Add(it);
+            }
+
+            if (filtered.Count == 0)
+            {
+                _listHost.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    Background = BrSoftGrey,
+                    Padding = new Thickness(16, 18, 16, 18),
+                    Child = new TextBlock
+                    {
+                        Text = "当前筛选条件下未发现长期闲置的大体积文件（或您已将其打标加入免扰白名单）。",
+                        FontSize = 11.8,
+                        Foreground = BrInkSecondary
+                    }
+                });
+                return;
+            }
+
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                StagnantItem item = filtered[i];
+                _listHost.Children.Add(BuildStagnantItemRow(item, maxItemBytes));
+                if (string.Equals(_expandedStagnantTagPath, item.FullPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    _listHost.Children.Add(BuildStagnantInlineTagBar(item));
+                }
+            }
+        }
+
+        private Border CreateStagnantDrivePill(string key, string label)
+        {
+            bool active = string.Equals(_stagnantDriveKey, key, StringComparison.OrdinalIgnoreCase);
+            Border pill = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Background = active ? Brushes.White : Brushes.Transparent,
+                Padding = new Thickness(10, 4, 10, 4),
+                Cursor = Cursors.Hand,
+                Child = new TextBlock
+                {
+                    Text = label,
+                    FontSize = 11.0,
+                    FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal,
+                    Foreground = active ? BrInkPrimary : BrInkSecondary
+                }
+            };
+            pill.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                if (!string.Equals(_stagnantDriveKey, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    _stagnantToastText = "";
+                    TriggerStagnantScanAsync(key);
+                }
+            };
+            return pill;
+        }
+
+        private Border BuildStagnantDarkKpiCard(string filterTarget, string title, string valText, string subText, Color dotColor, Thickness margin)
+        {
+            bool selected = string.Equals(_stagnantFilter, filterTarget, StringComparison.Ordinal);
+            Border card = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Background = BrDarkCard,
+                BorderBrush = selected ? new SolidColorBrush(dotColor) : Brushes.Transparent,
+                BorderThickness = new Thickness(1.2),
+                Padding = new Thickness(12, 9, 12, 9),
+                Margin = margin,
+                Cursor = Cursors.Hand
+            };
+
+            StackPanel sp = new StackPanel();
+            StackPanel head = new StackPanel { Orientation = Orientation.Horizontal };
+            head.Children.Add(new Border
+            {
+                Width = 6,
+                Height = 6,
+                CornerRadius = new CornerRadius(3),
+                Background = new SolidColorBrush(dotColor),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 6, 0)
+            });
+            head.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 10.6,
+                Foreground = new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xD8)),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            sp.Children.Add(head);
+
+            sp.Children.Add(new TextBlock
+            {
+                Text = valText,
+                FontSize = 16.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Brushes.White,
+                Margin = new Thickness(0, 3, 0, 2)
+            });
+
+            sp.Children.Add(new TextBlock
+            {
+                Text = subText,
+                FontSize = 9.8,
+                Foreground = new SolidColorBrush(Color.FromRgb(0xA1, 0xA1, 0xAA)),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+
+            card.Child = sp;
+            card.MouseEnter += delegate { card.Background = BrDarkCardHover; };
+            card.MouseLeave += delegate { card.Background = BrDarkCard; };
+            card.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                _activeStagnantQuadFilter = "";
+                _stagnantFilter = (_stagnantFilter == filterTarget) ? "ALL" : filterTarget;
+                RefreshGradePillVisuals();
+                RefreshQuadrantTileBorders();
+                RebuildWorkbenchList();
+            };
+            return card;
+        }
+
+        private Border CreateStagnantFilterPill(string filterKey, string label)
+        {
+            bool active = string.IsNullOrEmpty(_activeStagnantQuadFilter) &&
+                          string.Equals(_stagnantFilter, filterKey, StringComparison.Ordinal);
+            bool isWl = (filterKey == "WHITELIST");
+            Border b = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Background = active ? BrInkPrimary : (isWl ? BrEmeraldSoft : BrSoftGrey),
+                BorderBrush = active ? BrInkPrimary : (isWl ? Freeze(new SolidColorBrush(Color.FromRgb(0x86, 0xEF, 0xAC))) : BrDivider),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 4, 10, 4),
+                Margin = new Thickness(0, 0, 6, 4),
+                Cursor = Cursors.Hand,
+                Child = new TextBlock
+                {
+                    Text = label,
+                    FontSize = 10.8,
+                    FontWeight = active ? FontWeights.SemiBold : FontWeights.Medium,
+                    Foreground = active ? Brushes.White : (isWl ? BrEmeraldText : BrInkSecondary)
+                }
+            };
+            b.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                _activeStagnantQuadFilter = "";
+                _stagnantFilter = filterKey;
+                RefreshGradePillVisuals();
+                RefreshQuadrantTileBorders();
+                RebuildWorkbenchList();
+            };
+            return b;
+        }
+
+        private Border BuildStagnantItemRow(StagnantItem item, long maxBytes)
+        {
+            Border row = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = Brushes.White,
+                BorderBrush = BrDivider,
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(9, 8.5, 10, 8.5)
+            };
+            row.MouseEnter += delegate { row.Background = new SolidColorBrush(Color.FromRgb(0xFA, 0xFA, 0xFB)); };
+            row.MouseLeave += delegate { row.Background = Brushes.White; };
+            row.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.ClickCount == 2)
+                {
+                    e.Handled = true;
+                    OpenFolderInExplorer(item.FullPath);
+                }
+            };
+
+            Grid rg = new Grid();
+            rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(82) });
+            rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(84) });
+
+            // 左列：空间评分徽章
+            Brush scoreBg = (item.Tier == StagnantTier.HighRedundant) ? BrCrimsonSoft
+                : ((item.Tier == StagnantTier.TreasureHint || item.IsAutoTreasure) ? BrEmeraldSoft : BrAmberSoft);
+            Brush scoreFg = (item.Tier == StagnantTier.HighRedundant) ? BrCrimsonDark
+                : ((item.Tier == StagnantTier.TreasureHint || item.IsAutoTreasure) ? BrEmeraldText : BrAmberText);
+            string scoreSuffix = (item.Tier == StagnantTier.HighRedundant) ? "冗余"
+                : ((item.Tier == StagnantTier.TreasureHint || item.IsAutoTreasure) ? "原稿" : "冷置");
+
+            Border scoreBadge = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Background = scoreBg,
+                Padding = new Thickness(7, 3.5, 7, 3.5),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = string.Format("{0}分 · {1}", item.StagnantScore, scoreSuffix),
+                    FontSize = 10.2,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = scoreFg
+                }
+            };
+            Grid.SetColumn(scoreBadge, 0);
+            rg.Children.Add(scoreBadge);
+
+            // 中列：标题 + 品类/账龄微签 + 体积比例条 + 路径与处置建议
+            StackPanel mid = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 10, 0) };
+            StackPanel titleLine = new StackPanel { Orientation = Orientation.Horizontal };
+            titleLine.Children.Add(new TextBlock
+            {
+                Text = (item.IsDirectory ? "[目录] " : "") + item.Name,
+                FontSize = 11.8,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = BrInkPrimary,
+                MaxWidth = 300,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            titleLine.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(4),
+                Background = BrSoftGrey,
+                Padding = new Thickness(5.5, 1.5, 5.5, 1.5),
+                Margin = new Thickness(7, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = item.CategoryBadge,
+                    FontSize = 9.8,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = BrInkSecondary
+                }
+            });
+
+            titleLine.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(4),
+                Background = BrSoftGrey,
+                Padding = new Thickness(5.5, 1.5, 5.5, 1.5),
+                Margin = new Thickness(5, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = item.AgingBadge,
+                    FontSize = 9.8,
+                    Foreground = BrInkMuted
+                }
+            });
+            mid.Children.Add(titleLine);
+
+            double ratio = Math.Max(0.03, Math.Min(1.0, (double)item.Bytes / (double)Math.Max(1L, maxBytes)));
+            Border barTrack = new Border
+            {
+                Height = 3.2,
+                CornerRadius = new CornerRadius(1.6),
+                Background = new SolidColorBrush(Color.FromRgb(0xF1, 0xF1, 0xF4)),
+                Margin = new Thickness(0, 4, 0, 3.5)
+            };
+            Grid barGrid = new Grid();
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(ratio, GridUnitType.Star) });
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.001, 1.0 - ratio), GridUnitType.Star) });
+            Border barFill = new Border
+            {
+                CornerRadius = new CornerRadius(1.6),
+                Background = (item.Tier == StagnantTier.HighRedundant) ? BrCrimson
+                    : ((item.Tier == StagnantTier.TreasureHint || item.IsAutoTreasure)
+                        ? Freeze(new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E)))
+                        : Freeze(new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B))))
+            };
+            Grid.SetColumn(barFill, 0);
+            barGrid.Children.Add(barFill);
+            barTrack.Child = barGrid;
+            mid.Children.Add(barTrack);
+
+            mid.Children.Add(new TextBlock
+            {
+                Text = string.Format("{0}  ·  最后活跃 {1:yyyy-MM-dd}  ·  {2}", item.FullPath, item.LastActivityLocal, item.ReasonAdvice),
+                FontSize = 10.1,
+                Foreground = BrInkMuted,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            Grid.SetColumn(mid, 1);
+            rg.Children.Add(mid);
+
+            // 右中列：三枚轻盈微操作胶囊 [打标白名单] [定位] [移入回收站]
+            StackPanel actRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            bool tagOpen = string.Equals(_expandedStagnantTagPath, item.FullPath, StringComparison.OrdinalIgnoreCase);
+
+            Border btnTag = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Background = (tagOpen || item.IsAutoTreasure) ? BrEmeraldSoft : BrSoftGrey,
+                BorderBrush = (tagOpen || item.IsAutoTreasure) ? Freeze(new SolidColorBrush(Color.FromRgb(0x86, 0xEF, 0xAC))) : BrDivider,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(7.5, 3.5, 7.5, 3.5),
+                Margin = new Thickness(0, 0, 5, 0),
+                Cursor = Cursors.Hand,
+                Child = new TextBlock
+                {
+                    Text = tagOpen ? "收起标签" : "白名单",
+                    FontSize = 10.2,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = (tagOpen || item.IsAutoTreasure) ? BrEmeraldText : BrInkPrimary
+                }
+            };
+            AttachDarkHoverTip(btnTag, "打标签加入免扰白名单", "将重要大文件或文件夹打上标签（如合同资料、珍贵影像），后续分析将永久自动跳过不再打扰。");
+            btnTag.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                _expandedStagnantTagPath = tagOpen ? "" : item.FullPath;
+                RebuildWorkbenchList();
+            };
+            actRow.Children.Add(btnTag);
+
+            Border btnLoc = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Background = BrSoftGrey,
+                Padding = new Thickness(7.5, 3.5, 7.5, 3.5),
+                Margin = new Thickness(0, 0, 5, 0),
+                Cursor = Cursors.Hand,
+                Child = new TextBlock
+                {
+                    Text = "定位",
+                    FontSize = 10.2,
+                    Foreground = BrInkSecondary
+                }
+            };
+            btnLoc.MouseEnter += delegate { btnLoc.Background = new SolidColorBrush(Color.FromRgb(0xE4, 0xE4, 0xE7)); };
+            btnLoc.MouseLeave += delegate { btnLoc.Background = BrSoftGrey; };
+            btnLoc.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                OpenFolderInExplorer(item.FullPath);
+            };
+            actRow.Children.Add(btnLoc);
+
+            Border btnRecycle = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Background = Brushes.White,
+                BorderBrush = BrDivider,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(7.5, 3.5, 7.5, 3.5),
+                Cursor = Cursors.Hand,
+                Child = new TextBlock
+                {
+                    Text = "回收站",
+                    FontSize = 10.2,
+                    Foreground = BrInkSecondary
+                }
+            };
+            btnRecycle.MouseEnter += delegate { btnRecycle.Background = BrCrimsonSoft; btnRecycle.BorderBrush = BrCrimson; ((TextBlock)btnRecycle.Child).Foreground = BrCrimsonDark; };
+            btnRecycle.MouseLeave += delegate { btnRecycle.Background = Brushes.White; btnRecycle.BorderBrush = BrDivider; ((TextBlock)btnRecycle.Child).Foreground = BrInkSecondary; };
+            btnRecycle.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                PromptStagnantRecycleItem(item);
+            };
+            actRow.Children.Add(btnRecycle);
+
+            Grid.SetColumn(actRow, 2);
+            rg.Children.Add(actRow);
+
+            // 右列：体积大字
+            TextBlock szTxt = new TextBlock
+            {
+                Text = ByteFormatter.Format(item.Bytes),
+                FontSize = 12.2,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = (item.Tier == StagnantTier.HighRedundant) ? BrCrimson : BrInkPrimary,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(szTxt, 3);
+            rg.Children.Add(szTxt);
+
+            row.Child = rg;
+            return row;
+        }
+
+        private Border BuildStagnantInlineTagBar(StagnantItem item)
+        {
+            Border bar = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = new SolidColorBrush(Color.FromRgb(0xF6, 0xFA, 0xF7)),
+                BorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xBB, 0xF7, 0xD0))),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(11, 6.5, 11, 6.5),
+                Margin = new Thickness(12, 2, 4, 6)
+            };
+
+            WrapPanel wp = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            wp.Children.Add(new TextBlock
+            {
+                Text = item.IsDirectory ? "目录免扰：" : "免扰标签：",
+                FontSize = 10.4,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = BrEmeraldText,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 6, 0)
+            });
+
+            for (int i = 0; i < StagnantTagStore.PresetTags.Length; i++)
+            {
+                string preset = StagnantTagStore.PresetTags[i];
+                Border chip = new Border
+                {
+                    CornerRadius = new CornerRadius(11),
+                    Background = Brushes.White,
+                    BorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x86, 0xEF, 0xAC))),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(8.5, 3, 8.5, 3),
+                    Margin = new Thickness(0, 1, 5, 1),
+                    Cursor = Cursors.Hand,
+                    Child = new TextBlock
+                    {
+                        Text = "+ " + preset,
+                        FontSize = 10.2,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = BrEmeraldText
+                    }
+                };
+                chip.MouseEnter += delegate { chip.Background = BrEmeraldSoft; };
+                chip.MouseLeave += delegate { chip.Background = Brushes.White; };
+                chip.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    ApplyWhitelistTagToStagnantItem(item, preset);
+                };
+                wp.Children.Add(chip);
+            }
+
+            // 支持用户输入自定义标签名（如“客户A源码”、“2024年报”），圆角胶囊包裹保持一行丝滑对齐
+            Border customInputWrap = new Border
+            {
+                CornerRadius = new CornerRadius(11),
+                Background = Brushes.White,
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xD8)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(7, 1, 7, 1),
+                Margin = new Thickness(4, 1, 5, 1),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            TextBox customBox = new TextBox
+            {
+                Width = 88,
+                Height = 19,
+                FontSize = 10.2,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                BorderThickness = new Thickness(0),
+                Background = Brushes.Transparent,
+                Text = ""
+            };
+            customInputWrap.Child = customBox;
+            wp.Children.Add(customInputWrap);
+
+            Border btnCustomSave = new Border
+            {
+                CornerRadius = new CornerRadius(11),
+                Background = BrInkPrimary,
+                Padding = new Thickness(8.5, 3, 8.5, 3),
+                Margin = new Thickness(0, 1, 0, 1),
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = "自定义打标",
+                    FontSize = 10.1,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = Brushes.White
+                }
+            };
+            btnCustomSave.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                string txt = (customBox.Text ?? "").Trim();
+                ApplyWhitelistTagToStagnantItem(item, string.IsNullOrEmpty(txt) ? "重要保留" : txt);
+            };
+            customBox.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Enter)
+                {
+                    e.Handled = true;
+                    string txt = (customBox.Text ?? "").Trim();
+                    ApplyWhitelistTagToStagnantItem(item, string.IsNullOrEmpty(txt) ? "重要保留" : txt);
+                }
+            };
+            wp.Children.Add(btnCustomSave);
+
+            bar.Child = wp;
+            return bar;
+        }
+
+        private void BuildStagnantWhitelistRows()
+        {
+            List<StagnantWhitelistEntry> entries = StagnantTagStore.LoadEntries(_stagnantTestWhitelistPath);
+            _stagnantReport.WhitelistEntries = entries;
+
+            Border hint = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = new SolidColorBrush(Color.FromRgb(0xF6, 0xFA, 0xF7)),
+                BorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xBB, 0xF7, 0xD0))),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 8, 12, 8),
+                Margin = new Thickness(0, 0, 0, 8),
+                Child = new TextBlock
+                {
+                    Text = "轻盈持久化免扰库：已打标的重要大文件与文件夹保存在本地轻量配置中（零注册表污染），后续每次空间分析均在内核遍历层自动跳过，不再重复打扰。随时可在此解除豁免。",
+                    FontSize = 10.8,
+                    Foreground = BrEmeraldText,
+                    TextWrapping = TextWrapping.Wrap
+                }
+            };
+            _listHost.Children.Add(hint);
+
+            if (entries.Count == 0)
+            {
+                _listHost.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    Background = BrSoftGrey,
+                    Padding = new Thickness(16, 18, 16, 18),
+                    Child = new TextBlock
+                    {
+                        Text = "当前尚未添加任何白名单标签。在空间分析列表中点击任意行右侧「白名单」即可一键打标免扰。",
+                        FontSize = 11.6,
+                        Foreground = BrInkSecondary
+                    }
+                });
+                return;
+            }
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                StagnantWhitelistEntry entry = entries[i];
+                if (!string.IsNullOrEmpty(_searchKeyword))
+                {
+                    string kw = _searchKeyword.ToLowerInvariant();
+                    if ((entry.DisplayName ?? "").ToLowerInvariant().IndexOf(kw) < 0 &&
+                        (entry.NormalizedPath ?? "").ToLowerInvariant().IndexOf(kw) < 0 &&
+                        (entry.TagLabel ?? "").ToLowerInvariant().IndexOf(kw) < 0)
+                        continue;
+                }
+
+                Border row = new Border
+                {
+                    CornerRadius = new CornerRadius(9),
+                    Background = Brushes.White,
+                    BorderBrush = BrDivider,
+                    BorderThickness = new Thickness(0, 0, 0, 1),
+                    Padding = new Thickness(9, 8.5, 10, 8.5)
+                };
+                Grid rg = new Grid();
+                rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(96) });
+                rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(84) });
+
+                Border badge = new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    Background = BrEmeraldSoft,
+                    Padding = new Thickness(7.5, 3.5, 7.5, 3.5),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock
+                    {
+                        Text = entry.TagLabel,
+                        FontSize = 10.2,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = BrEmeraldText,
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    }
+                };
+                Grid.SetColumn(badge, 0);
+                rg.Children.Add(badge);
+
+                StackPanel mid = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 10, 0) };
+                mid.Children.Add(new TextBlock
+                {
+                    Text = (entry.IsDirectory ? "[目录免扰] " : "[文件免扰] ") + entry.DisplayName,
+                    FontSize = 11.7,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = BrInkPrimary,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+                mid.Children.Add(new TextBlock
+                {
+                    Text = string.Format("{0}  ·  打标于 {1}", entry.NormalizedPath, entry.AddedAt),
+                    FontSize = 10.1,
+                    Foreground = BrInkMuted,
+                    Margin = new Thickness(0, 2, 0, 0),
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+                Grid.SetColumn(mid, 1);
+                rg.Children.Add(mid);
+
+                StackPanel act = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                Border btnLoc = new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    Background = BrSoftGrey,
+                    Padding = new Thickness(8, 3.5, 8, 3.5),
+                    Margin = new Thickness(0, 0, 6, 0),
+                    Cursor = Cursors.Hand,
+                    Child = new TextBlock { Text = "定位", FontSize = 10.2, Foreground = BrInkSecondary }
+                };
+                btnLoc.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    OpenFolderInExplorer(entry.NormalizedPath);
+                };
+                act.Children.Add(btnLoc);
+
+                Border btnRemove = new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    Background = Brushes.White,
+                    BorderBrush = BrDivider,
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(8, 3.5, 8, 3.5),
+                    Cursor = Cursors.Hand,
+                    Child = new TextBlock { Text = "解除白名单", FontSize = 10.2, Foreground = BrInkSecondary }
+                };
+                btnRemove.MouseEnter += delegate { btnRemove.Background = BrCrimsonSoft; btnRemove.BorderBrush = BrCrimson; ((TextBlock)btnRemove.Child).Foreground = BrCrimsonDark; };
+                btnRemove.MouseLeave += delegate { btnRemove.Background = Brushes.White; btnRemove.BorderBrush = BrDivider; ((TextBlock)btnRemove.Child).Foreground = BrInkSecondary; };
+                btnRemove.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    StagnantTagStore.RemoveTag(entry.NormalizedPath, _stagnantTestWhitelistPath);
+                    _stagnantToastText = string.Format("已解除「{0}」的白名单标签，点击「重新分析」即可重新纳入评估", entry.DisplayName);
+                    RecalculateStagnantReportSummary();
+                    UpdateDriveAndSummaryVisuals();
+                    RebuildWorkbenchList();
+                };
+                act.Children.Add(btnRemove);
+                Grid.SetColumn(act, 2);
+                rg.Children.Add(act);
+
+                TextBlock sz = new TextBlock
+                {
+                    Text = entry.SizeBytes > 0 ? ByteFormatter.Format(entry.SizeBytes) : "--",
+                    FontSize = 12.0,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = BrInkPrimary,
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Grid.SetColumn(sz, 3);
+                rg.Children.Add(sz);
+
+                row.Child = rg;
+                _listHost.Children.Add(row);
+            }
         }
 
         private void BuildRadarDuplicateView()
@@ -4881,33 +6529,40 @@ namespace SwiftClean
                         e.Handled = true;
                         if (_currentScope == ExecutionScope.RealDriveAuditOnly)
                         {
-                            MessageBox.Show(this, "当前处于只读体检模式，请先切换为标准模式或演练靶场后再操作。", "只读保护提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                            ShowSwiftNotice("只读保护提示", "当前处于只读体检模式，已锁定一切写入与迁移操作。", "请先切换为标准模式或演练靶场后再执行。");
                             return;
                         }
-                        MessageBoxResult confirm = MessageBox.Show(
-                            this,
-                            "已通过五道证据核验判定该文件夹属于「已卸载软件遗留孤儿目录」：\n\n" +
-                            "目录：" + capturedOrphan.FullPath + "\n" +
-                            "核验：" + capturedOrphan.OrphanEvidenceSummary + "\n\n" +
-                            "是否将其安全迁入跨盘后悔仓（不直接永久删除，14 天内随时可一键原路还原）？",
-                            "移入跨盘后悔仓确认",
-                            MessageBoxButton.OKCancel,
-                            MessageBoxImage.Question);
-                        if (confirm != MessageBoxResult.OK) return;
+                        List<KeyValuePair<string, string>> orphanMeta = new List<KeyValuePair<string, string>>();
+                        orphanMeta.Add(new KeyValuePair<string, string>("目录", capturedOrphan.FullPath));
+                        orphanMeta.Add(new KeyValuePair<string, string>("核验", capturedOrphan.OrphanEvidenceSummary));
 
-                        ExecutionResult exRes = _engine.EvacuateOrphanDirectoryToVault(_currentReport, capturedOrphan);
-                        if (exRes.Success)
-                        {
-                            _currentReport.GiantDirectories.Remove(capturedOrphan);
-                            if (exRes.ReclaimedPhysicalBytes > 0)
-                                _kineticChamber.TriggerDetonation(exRes.ReclaimedPhysicalBytes);
-                            UpdateDriveAndSummaryVisuals();
-                            RebuildWorkbenchList();
-                        }
-                        else
-                        {
-                            MessageBox.Show(this, exRes.Message, "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-                        }
+                        ShowSwiftDialog(
+                            "安全隔离",
+                            false,
+                            "迁入跨盘后悔仓",
+                            "五道证据核验已确认该文件夹属于「已卸载软件遗留孤儿目录」，是否将其安全隔离？",
+                            orphanMeta,
+                            "绝不直接硬删，迁入非系统盘后悔仓保留 14 天，随时可一键原路无损还原。",
+                            "迁入后悔仓",
+                            "取消",
+                            null,
+                            delegate(int choice)
+                            {
+                                if (choice != 1) return;
+                                ExecutionResult exRes = _engine.EvacuateOrphanDirectoryToVault(_currentReport, capturedOrphan);
+                                if (exRes.Success)
+                                {
+                                    _currentReport.GiantDirectories.Remove(capturedOrphan);
+                                    if (exRes.ReclaimedPhysicalBytes > 0)
+                                        _kineticChamber.TriggerDetonation(exRes.ReclaimedPhysicalBytes);
+                                    UpdateDriveAndSummaryVisuals();
+                                    RebuildWorkbenchList();
+                                }
+                                else
+                                {
+                                    ShowSwiftNotice("操作提示", exRes.Message);
+                                }
+                            });
                     };
                     actRow.Children.Add(btnVaultOrphan);
                 }
@@ -6409,7 +8064,7 @@ namespace SwiftClean
                 {
                     if (picked.StartsWith("C:\\", StringComparison.OrdinalIgnoreCase))
                     {
-                        MessageBox.Show(this, "请选择 D: / E: 等非 C: 盘目录，以免占用系统盘空间。", "敏清 SwiftClean", MessageBoxButton.OK, MessageBoxImage.Information);
+                        ShowSwiftNotice("目录选择提示", "请选择 D: / E: 等非 C: 盘文件夹作为统一后悔仓。", "将后悔仓置于非系统盘，才能真正为 C: 盘腾出可用空间。");
                         return;
                     }
                     string finalVault = picked.IndexOf("后悔仓", StringComparison.OrdinalIgnoreCase) >= 0 || picked.IndexOf("SwiftClean", StringComparison.OrdinalIgnoreCase) >= 0
@@ -6947,7 +8602,7 @@ namespace SwiftClean
 
                     if (!res.Success && !string.IsNullOrEmpty(res.Message))
                     {
-                        MessageBox.Show(this, res.Message, "敏清 SwiftClean · 安全拦截提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                        ShowSwiftNotice("安全拦截提示", res.Message, "您的任何个人文档与原稿文件均未受影响。");
                         return;
                     }
 
@@ -7338,8 +8993,8 @@ namespace SwiftClean
                 {
                     new string[] { "第 1 步 · 看绿标确认零误伤", "启动约 7 秒完成扫描后，清单右上角会出现绿色「✓ 已反向核验 X,XXX 个命中项 · 7 重防误删门禁 100% 零误伤通过」。默认勾选的 S+A 级均为浏览器/系统/开发工具纯缓存。" },
                     new string[] { "第 2 步 · 按住或点击「⚡ 一键放心清理」", "默认开启「跨盘后悔舱保护（可撤回）」，可逆项自动移入空间充裕的 D: 盘隔离保护 14 天，常用软件静态组件采用 Win10/11 内核 WOF 无损瘦身（不删任何文件，软件照常秒开）。" },
-                    new string[] { "第 3 步 · 发现空间仍不够？去「全盘透视」与「存储扩展」", "左侧第 2 个雷达图标查看哪些未知大文件夹/重复包偷占了 C 盘；左侧第 3 个六边形图标可一键把休眠文件减半、把飞书/微信/大模型无感搬到 D: 盘（原软件完全无感知）。" },
-                    new string[] { "想先拿假数据练手？点右上角「演练靶场」", "顶栏右侧可随时切换「实机 C: 盘」与「演练靶场」。演练靶场在隔离沙箱内模拟完整清理、粒子爆炸与后悔归位，100% 不触碰您的真实文件。" }
+                    new string[] { "第 3 步 · 发现空间仍不够？去「全盘透视」与「存储扩展」", "左侧第 2 个雷达图标查看哪些未知大文件夹/重复包偷占了 C 盘；左侧第 4 个六边形图标可一键把休眠文件减半、把飞书/微信/大模型无感搬到 D: 盘（原软件完全无感知）。" },
+                    new string[] { "其他盘也塞满了旧大文件？点右上角「空间分析」", "顶栏右侧可一键切换至「D:/E: 空间分析」。系统以只读模式识别长期不用的旧安装包、解压双份压缩包与闲置工程依赖；重要合同或老照片可一键打标签加入白名单，后续永不打扰。" }
                 };
             }
             else if (idx == 1)
@@ -7348,10 +9003,10 @@ namespace SwiftClean
                 intro = "采用黑曜导航轨 + 暖石总览层 + 纯白工作台三层纸感架构，界面任意留白处按住左键均可丝滑拖动窗口：";
                 items = new string[][]
                 {
-                    new string[] { "最左侧黑曜竖栏（6 个图标自上而下）", "上方 4 个主工作台：[1] 共识清理（主界面） · [2] 全盘透视（大目录/查重/7日增长） · [3] 存储扩展（系统巨兽瘦身/无感跨盘搬家） · [4] 后悔归位（一键还原）。下方 3 个工具：[↻] 重新体检 · [i] 软件说明 · [📖] 使用手册。" },
+                    new string[] { "最左侧黑曜竖栏（5 大工作台 + 底部工具）", "上方 5 个主工作台：[1] 共识清理（C盘主界面） · [2] 全盘透视（大目录/查重/7日增长） · [3] 空间分析（非系统盘冷文件透视与白名单标签） · [4] 存储扩展（系统巨兽瘦身/无感跨盘搬家） · [5] 后悔归位（一键还原）。下方 3 个工具：[↻] 重新体检 · [i] 软件说明 · [📖] 使用手册。" },
                     new string[] { "顶栏「◀ 铺开纸面 / ▶ 展开总览」与纸脊拖拽", "点击顶栏左上角胶囊，或按住纯白工作台左边缘的浅灰竖条左右拖拽，可将白纸向左铺满全屏沉浸检视长列表，再次点击即弹回三栏视图。" },
-                    new string[] { "分级胶囊（全部 / S 必清 / A 秒清 / B 审慎 / L 铁锁）", "S/A 级：100% 纯缓存或可自动重建产物，默认安全勾选；B 级：高收益审慎项（如超 14 天 AI 历史会话缓冲、超 30 天下载安装包），默认绝不勾选，供您按需移入后悔仓；L 铁锁：系统核心、微信记录、设计原稿，物理锁定禁删。" },
-                    new string[] { "四象限黑卡与底部彩色涡流「扫描」球", "点击任意一张四象限卡片（系统与浏览器 / 研发与压缩库 / 办公与安装包 / IDE 与冷会话）可单独过滤该领域项目；点击底部彩色粒子球随时重新全盘体检。" }
+                    new string[] { "分级胶囊（C盘清理 / 数据盘分析自动随盘切换）", "C盘模式下为「全部 / S 必清 / A 秒清 / B 审慎 / L 铁锁」；切换至数据盘空间分析时自动联动为「全部 / 高冗余 / 1年+ / 原稿 / 白名单」。" },
+                    new string[] { "四象限黑卡与底部旋转粒子球（运行中再点即停）", "点击任意一张四象限卡片可单独筛选对应类别；点击左下角彩色粒子球启动全盘扫描或空间分析，旋转运行中再次点击粒子球即可随时停止。" }
                 };
             }
             else if (idx == 2)
@@ -7517,6 +9172,445 @@ namespace SwiftClean
             }
         }
 
+        // ====== 敏清 SwiftClean 原生极简美学轻量模态对话框（彻底告别 Windows 98 风格系统 MessageBox） ======
+        private Border BuildSwiftDialogOverlay()
+        {
+            Border backdrop = new Border
+            {
+                CornerRadius = _useNativeDwmFrame ? new CornerRadius(0) : new CornerRadius(24),
+                Background = new SolidColorBrush(Color.FromArgb(106, 0x0E, 0x0E, 0x13)),
+                Visibility = Visibility.Collapsed
+            };
+            backdrop.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                ResolveSwiftDialog(0);
+            };
+
+            Border card = new Border
+            {
+                Width = 404,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                CornerRadius = new CornerRadius(16),
+                Background = Brushes.White,
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xE6, 0xE3, 0xDF)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(20, 17, 20, 16)
+            };
+            card.Effect = new DropShadowEffect
+            {
+                BlurRadius = 34,
+                ShadowDepth = 10,
+                Direction = 270,
+                Color = Colors.Black,
+                Opacity = 0.20
+            };
+            card.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+            };
+
+            StackPanel root = new StackPanel();
+
+            // 1. 顶部微标签 + 精致标题 + 右上角轻巧关闭钮
+            Grid headRow = new Grid { Margin = new Thickness(0, 0, 0, 9) };
+            headRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            headRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel titleLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _dialogBadgeBorder = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = BrCrimsonSoft,
+                Padding = new Thickness(6.5, 1.8, 6.5, 1.8),
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _dialogBadgeTxt = new TextBlock
+            {
+                Text = "安全确认",
+                FontSize = 9.8,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = BrCrimsonDark
+            };
+            _dialogBadgeBorder.Child = _dialogBadgeTxt;
+            titleLeft.Children.Add(_dialogBadgeBorder);
+
+            _dialogTitleTxt = new TextBlock
+            {
+                Text = "操作确认",
+                FontSize = 13.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = BrInkPrimary,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            titleLeft.Children.Add(_dialogTitleTxt);
+            Grid.SetColumn(titleLeft, 0);
+            headRow.Children.Add(titleLeft);
+
+            Border btnCloseX = new Border
+            {
+                Width = 23,
+                Height = 23,
+                CornerRadius = new CornerRadius(6.5),
+                Background = Brushes.Transparent,
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            TextBlock txtCloseX = new TextBlock
+            {
+                Text = "✕",
+                FontSize = 10.5,
+                Foreground = BrInkMuted,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            btnCloseX.Child = txtCloseX;
+            btnCloseX.MouseEnter += delegate { btnCloseX.Background = BrSoftGrey; txtCloseX.Foreground = BrInkPrimary; };
+            btnCloseX.MouseLeave += delegate { btnCloseX.Background = Brushes.Transparent; txtCloseX.Foreground = BrInkMuted; };
+            btnCloseX.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                ResolveSwiftDialog(0);
+            };
+            Grid.SetColumn(btnCloseX, 1);
+            headRow.Children.Add(btnCloseX);
+            root.Children.Add(headRow);
+
+            // 2. 主说明正文（字号克制舒展，行距通透）
+            _dialogMessageTxt = new TextBlock
+            {
+                FontSize = 11.4,
+                Foreground = BrInkSecondary,
+                LineHeight = 17.6,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            root.Children.Add(_dialogMessageTxt);
+
+            // 3. 暖石白结构化属性明细卡（用于文件名称/路径/体积或版本信息，整洁单行省略防撑破）
+            _dialogMetaWrap = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(Color.FromRgb(0xF8, 0xF7, 0xF5)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xEC, 0xE9, 0xE4)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 8.5, 12, 8.5),
+                Margin = new Thickness(0, 0, 0, 10),
+                Visibility = Visibility.Collapsed
+            };
+            _dialogMetaHost = new StackPanel();
+            _dialogMetaWrap.Child = _dialogMetaHost;
+            root.Children.Add(_dialogMetaWrap);
+
+            // 4. 温和底部微注说明
+            _dialogFootnoteTxt = new TextBlock
+            {
+                FontSize = 10.4,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x8A, 0x85, 0x7E)),
+                LineHeight = 15.6,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 13),
+                Visibility = Visibility.Collapsed
+            };
+            root.Children.Add(_dialogFootnoteTxt);
+
+            // 5. 底部轻量胶囊按钮栏
+            Grid footRow = new Grid();
+            footRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            footRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _dialogLinkBtn = new Border
+            {
+                CornerRadius = new CornerRadius(7),
+                Background = Brushes.Transparent,
+                Padding = new Thickness(6, 4.5, 8, 4.5),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = Cursors.Hand,
+                Visibility = Visibility.Collapsed
+            };
+            _dialogLinkTxt = new TextBlock
+            {
+                Text = "前往官网",
+                FontSize = 10.8,
+                Foreground = BrInkSecondary
+            };
+            _dialogLinkBtn.Child = _dialogLinkTxt;
+            _dialogLinkBtn.MouseEnter += delegate { _dialogLinkBtn.Background = BrSoftGrey; _dialogLinkTxt.Foreground = BrInkPrimary; };
+            _dialogLinkBtn.MouseLeave += delegate { _dialogLinkBtn.Background = Brushes.Transparent; _dialogLinkTxt.Foreground = BrInkSecondary; };
+            _dialogLinkBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                ResolveSwiftDialog(2);
+            };
+            Grid.SetColumn(_dialogLinkBtn, 0);
+            footRow.Children.Add(_dialogLinkBtn);
+
+            StackPanel rightBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+
+            _dialogCancelBtn = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = new SolidColorBrush(Color.FromRgb(0xF4, 0xF4, 0xF6)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xE4, 0xE4, 0xE8)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14, 5.5, 14, 5.5),
+                Margin = new Thickness(0, 0, 8, 0),
+                Cursor = Cursors.Hand
+            };
+            _dialogCancelTxt = new TextBlock
+            {
+                Text = "取消",
+                FontSize = 11.2,
+                Foreground = BrInkSecondary,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _dialogCancelBtn.Child = _dialogCancelTxt;
+            _dialogCancelBtn.MouseEnter += delegate
+            {
+                _dialogCancelBtn.Background = new SolidColorBrush(Color.FromRgb(0xEA, 0xEA, 0xEE));
+                _dialogCancelTxt.Foreground = BrInkPrimary;
+            };
+            _dialogCancelBtn.MouseLeave += delegate
+            {
+                _dialogCancelBtn.Background = new SolidColorBrush(Color.FromRgb(0xF4, 0xF4, 0xF6));
+                _dialogCancelTxt.Foreground = BrInkSecondary;
+            };
+            _dialogCancelBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                ResolveSwiftDialog(0);
+            };
+            rightBtns.Children.Add(_dialogCancelBtn);
+
+            _dialogPrimaryBtn = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = BrDarkCard,
+                Padding = new Thickness(15, 5.5, 15, 5.5),
+                Cursor = Cursors.Hand
+            };
+            _dialogPrimaryTxt = new TextBlock
+            {
+                Text = "确定",
+                FontSize = 11.2,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Brushes.White,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _dialogPrimaryBtn.Child = _dialogPrimaryTxt;
+            _dialogPrimaryBtn.MouseEnter += delegate
+            {
+                _dialogPrimaryBtn.Background = _dialogPrimaryIsCrimson
+                    ? new SolidColorBrush(Color.FromRgb(0xDC, 0x26, 0x26))
+                    : BrDarkCardHover;
+            };
+            _dialogPrimaryBtn.MouseLeave += delegate
+            {
+                _dialogPrimaryBtn.Background = _dialogPrimaryIsCrimson ? BrCrimson : BrDarkCard;
+            };
+            _dialogPrimaryBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                ResolveSwiftDialog(1);
+            };
+            rightBtns.Children.Add(_dialogPrimaryBtn);
+
+            Grid.SetColumn(rightBtns, 1);
+            footRow.Children.Add(rightBtns);
+            root.Children.Add(footRow);
+
+            card.Child = root;
+            backdrop.Child = card;
+            return backdrop;
+        }
+
+        public void ShowSwiftDialog(
+            string badgeText,
+            bool crimsonTheme,
+            string title,
+            string message,
+            IList<KeyValuePair<string, string>> metaRows,
+            string footnote,
+            string primaryText,
+            string cancelText,
+            string secondaryLinkText,
+            Action<int> onResolved)
+        {
+            if (_dialogModalOverlay == null) return;
+            HideClickDetailCard();
+
+            _dialogPrimaryIsCrimson = crimsonTheme;
+            _dialogResolveCallback = onResolved;
+
+            _dialogBadgeTxt.Text = string.IsNullOrEmpty(badgeText) ? (crimsonTheme ? "安全确认" : "提示") : badgeText;
+            _dialogBadgeBorder.Background = crimsonTheme
+                ? BrCrimsonSoft
+                : new SolidColorBrush(Color.FromRgb(0xF1, 0xF0, 0xED));
+            _dialogBadgeTxt.Foreground = crimsonTheme
+                ? BrCrimsonDark
+                : BrInkSecondary;
+
+            _dialogTitleTxt.Text = title ?? "提示";
+            _dialogMessageTxt.Text = message ?? "";
+            _dialogMessageTxt.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
+
+            _dialogMetaHost.Children.Clear();
+            if (metaRows != null && metaRows.Count > 0)
+            {
+                for (int i = 0; i < metaRows.Count; i++)
+                {
+                    KeyValuePair<string, string> kv = metaRows[i];
+                    Grid row = new Grid { Margin = new Thickness(0, i == 0 ? 0 : 4.5, 0, 0) };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(40) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                    TextBlock lbl = new TextBlock
+                    {
+                        Text = kv.Key,
+                        FontSize = 10.5,
+                        Foreground = new SolidColorBrush(Color.FromRgb(0x8C, 0x87, 0x80)),
+                        VerticalAlignment = VerticalAlignment.Top
+                    };
+                    Grid.SetColumn(lbl, 0);
+                    row.Children.Add(lbl);
+
+                    TextBlock val = new TextBlock
+                    {
+                        Text = kv.Value ?? "",
+                        FontSize = 10.8,
+                        FontWeight = (i == 0) ? FontWeights.SemiBold : FontWeights.Normal,
+                        Foreground = (i == 0) ? BrInkPrimary : BrInkSecondary,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        ToolTip = kv.Value
+                    };
+                    Grid.SetColumn(val, 1);
+                    row.Children.Add(val);
+
+                    _dialogMetaHost.Children.Add(row);
+                }
+                _dialogMetaWrap.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _dialogMetaWrap.Visibility = Visibility.Collapsed;
+            }
+
+            if (!string.IsNullOrEmpty(footnote))
+            {
+                _dialogFootnoteTxt.Text = footnote;
+                _dialogFootnoteTxt.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _dialogFootnoteTxt.Visibility = Visibility.Collapsed;
+            }
+
+            _dialogPrimaryTxt.Text = string.IsNullOrEmpty(primaryText) ? "确定" : primaryText;
+            _dialogPrimaryBtn.Background = crimsonTheme ? BrCrimson : BrDarkCard;
+
+            if (!string.IsNullOrEmpty(cancelText))
+            {
+                _dialogCancelTxt.Text = cancelText;
+                _dialogCancelBtn.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _dialogCancelBtn.Visibility = Visibility.Collapsed;
+            }
+
+            if (!string.IsNullOrEmpty(secondaryLinkText))
+            {
+                _dialogLinkTxt.Text = secondaryLinkText;
+                _dialogLinkBtn.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _dialogLinkBtn.Visibility = Visibility.Collapsed;
+            }
+
+            _dialogModalOverlay.Visibility = Visibility.Visible;
+        }
+
+        public void PromptStagnantRecycleItem(StagnantItem item)
+        {
+            if (item == null) return;
+            List<KeyValuePair<string, string>> meta = new List<KeyValuePair<string, string>>();
+            meta.Add(new KeyValuePair<string, string>("名称", item.Name));
+            meta.Add(new KeyValuePair<string, string>("路径", item.FullPath));
+            meta.Add(new KeyValuePair<string, string>("体积", string.Format("{0}  ·  {1} 天未动", ByteFormatter.Format(item.Bytes), item.IdleDays)));
+
+            ShowSwiftDialog(
+                "安全确认",
+                true,
+                "移入系统回收站",
+                "确认将以下闲置项目移入 Windows 系统回收站吗？",
+                meta,
+                "注：非物理粉碎，移入后如反悔仍可随时从桌面「回收站」原样还原。",
+                "移入回收站",
+                "取消",
+                null,
+                delegate(int choice)
+                {
+                    if (choice != 1) return;
+                    bool ok = Win32Native.MoveFileToRecycleBin(item.FullPath);
+                    if (ok || (!File.Exists(item.FullPath) && !Directory.Exists(item.FullPath)))
+                    {
+                        item.IsRemoved = true;
+                        _expandedStagnantTagPath = "";
+                        _stagnantToastText = string.Format("✓ 已将「{0}」({1}) 安全移入系统回收站", item.Name, ByteFormatter.Format(item.Bytes));
+                        RecalculateStagnantReportSummary();
+                        UpdateDriveAndSummaryVisuals();
+                        RebuildWorkbenchList();
+                    }
+                    else
+                    {
+                        ShowSwiftNotice(
+                            "文件占用提示",
+                            "该文件或目录当前可能正被其他程序打开占用，暂时无法移入回收站。",
+                            "建议先关闭正在使用该文件的软件后再重试。");
+                    }
+                });
+        }
+
+        public void ShowSwiftNotice(string title, string message, string footnote = null)
+        {
+            ShowSwiftDialog("状态提示", false, title, message, null, footnote, "知道了", null, null, null);
+        }
+
+        private void ResolveSwiftDialog(int choice)
+        {
+            if (_dialogModalOverlay != null)
+                _dialogModalOverlay.Visibility = Visibility.Collapsed;
+            Action<int> cb = _dialogResolveCallback;
+            _dialogResolveCallback = null;
+            if (cb != null)
+                cb(choice);
+        }
+
+        public bool IsSwiftDialogVisibleForTest()
+        {
+            return _dialogModalOverlay != null && _dialogModalOverlay.Visibility == Visibility.Visible;
+        }
+
+        public string GetSwiftDialogTitleForTest()
+        {
+            return _dialogTitleTxt != null ? (_dialogTitleTxt.Text ?? "") : "";
+        }
+
+        public double GetSwiftDialogTitleFontSizeForTest()
+        {
+            return _dialogTitleTxt != null ? _dialogTitleTxt.FontSize : 0.0;
+        }
+
+        public void TriggerSwiftDialogChoiceForTest(int choice)
+        {
+            ResolveSwiftDialog(choice);
+        }
+
         private void StartBackgroundUpdateProbeAsync(bool manualTriggered, Action<bool> onDone = null)
         {
             if (!manualTriggered && !AutoUpdater.IsAutoCheckEnabled())
@@ -7550,12 +9644,10 @@ namespace SwiftClean
                         if (onDone != null) onDone(false);
                         if (manualTriggered)
                         {
-                            MessageBox.Show(
-                                this,
-                                "当前运行的敏清 SwiftClean v" + AutoUpdater.CurrentAppVersion + " 已是最新发布版本（或当前处于离线状态）。",
-                                "敏清 SwiftClean · 版本检查",
-                                MessageBoxButton.OK,
-                                MessageBoxImage.Information);
+                            ShowSwiftNotice(
+                                "版本检查",
+                                "当前运行的敏清 SwiftClean v" + AutoUpdater.CurrentAppVersion + " 已是最新发布版本（或当前处于离线环境）。",
+                                "单文件零依赖 · 零后台常驻 · 永久免费");
                         }
                     }
                 }));
@@ -7566,78 +9658,96 @@ namespace SwiftClean
         {
             if (info == null || _isUpdatingSelf) return;
 
-            System.Text.StringBuilder notes = new System.Text.StringBuilder();
-            notes.AppendFormat("检测到敏清 SwiftClean 新版本：v{0}（当前版本 v{1}）\r\n", info.LatestVersion, AutoUpdater.CurrentAppVersion);
+            List<KeyValuePair<string, string>> upMeta = new List<KeyValuePair<string, string>>();
+            upMeta.Add(new KeyValuePair<string, string>("新版本", string.Format("v{0}（当前 v{1}）", info.LatestVersion, AutoUpdater.CurrentAppVersion)));
             if (!string.IsNullOrEmpty(info.PublishedAt))
-                notes.AppendFormat("发布日期：{0}\r\n", info.PublishedAt);
+                upMeta.Add(new KeyValuePair<string, string>("发布日", info.PublishedAt));
+
+            string summaryLine = "是否立即下载并通过 RSA-2048 验签执行单文件免安装热升级？";
             if (info.Changelog != null && info.Changelog.Count > 0)
             {
-                notes.AppendLine("\r\n【本次更新内容】");
-                for (int i = 0; i < info.Changelog.Count; i++)
-                    notes.AppendLine("  · " + info.Changelog[i]);
-            }
-            notes.AppendLine("\r\n是否立即下载并通过 RSA-2048 验签执行「1 秒单文件免装热升级」？");
-            notes.AppendLine("（点击「是」自动升级并重启；点击「否」打开产品官网查看详情；点击「取消」稍后再说）");
-
-            MessageBoxResult choice = MessageBox.Show(
-                this,
-                notes.ToString(),
-                "敏清 SwiftClean · 发现新版本 v" + info.LatestVersion,
-                MessageBoxButton.YesNoCancel,
-                MessageBoxImage.Information);
-
-            if (choice == MessageBoxResult.No)
-            {
-                try { Process.Start(!string.IsNullOrEmpty(info.WebUrl) ? info.WebUrl : AutoUpdater.ProductAnchorUrl); } catch { }
-                return;
-            }
-            if (choice != MessageBoxResult.Yes)
-                return;
-
-            _isUpdatingSelf = true;
-            if (_txtTopUpdatePill != null)
-                _txtTopUpdatePill.Text = "正在安全下载校验 v" + info.LatestVersion + " ...";
-
-            string currentExePath = System.Reflection.Assembly.GetExecutingAssembly().Location;
-            Task.Run(delegate
-            {
-                string err;
-                bool ok = AutoUpdater.DownloadVerifyAndStageUpdate(info, currentExePath, true, out err);
-                Dispatcher.BeginInvoke(new Action(delegate
+                System.Text.StringBuilder sb = new System.Text.StringBuilder();
+                int take = Math.Min(3, info.Changelog.Count);
+                for (int i = 0; i < take; i++)
                 {
-                    _isUpdatingSelf = false;
-                    if (!ok)
+                    if (i > 0) sb.Append("；");
+                    sb.Append(info.Changelog[i]);
+                }
+                upMeta.Add(new KeyValuePair<string, string>("更新项", sb.ToString()));
+            }
+
+            ShowSwiftDialog(
+                "发现新版本",
+                false,
+                "升级至 SwiftClean v" + info.LatestVersion,
+                summaryLine,
+                upMeta,
+                "通过 RSA-2048 签名与 SHA-256 校验后秒级替换重启，零残留无需安装向导。",
+                "立即升级",
+                "稍后再说",
+                "前往官网查看",
+                delegate(int choice)
+                {
+                    if (choice == 2)
                     {
-                        if (_txtTopUpdatePill != null)
-                            _txtTopUpdatePill.Text = "↑ 发现 v" + info.LatestVersion + " · 点击重试";
-                        MessageBoxResult openWeb = MessageBox.Show(
-                            this,
-                            err + "\r\n\r\n是否立即在浏览器打开产品矩阵官网手动获取最新版？",
-                            "敏清 SwiftClean · 在线热升级提示",
-                            MessageBoxButton.YesNo,
-                            MessageBoxImage.Warning);
-                        if (openWeb == MessageBoxResult.Yes)
-                        {
-                            try { Process.Start(!string.IsNullOrEmpty(info.WebUrl) ? info.WebUrl : AutoUpdater.ProductAnchorUrl); } catch { }
-                        }
+                        try { Process.Start(!string.IsNullOrEmpty(info.WebUrl) ? info.WebUrl : AutoUpdater.ProductAnchorUrl); } catch { }
                         return;
                     }
+                    if (choice != 1)
+                        return;
 
-                    // 升级包已通过 RSA-2048 + SHA-256 核验并就位：先释放单实例互斥锁，再拉起新版进程并退出当前窗口
-                    Program.ReleaseSingleInstanceMutex();
-                    try
+                    _isUpdatingSelf = true;
+                    if (_txtTopUpdatePill != null)
+                        _txtTopUpdatePill.Text = "正在安全下载校验 v" + info.LatestVersion + " ...";
+
+                    string currentExePath = System.Reflection.Assembly.GetExecutingAssembly().Location;
+                    Task.Run(delegate
                     {
-                        Process.Start(new ProcessStartInfo
+                        string err;
+                        bool ok = AutoUpdater.DownloadVerifyAndStageUpdate(info, currentExePath, true, out err);
+                        Dispatcher.BeginInvoke(new Action(delegate
                         {
-                            FileName = currentExePath,
-                            WorkingDirectory = System.IO.Path.GetDirectoryName(currentExePath) ?? "",
-                            UseShellExecute = true
-                        });
-                    }
-                    catch { }
-                    Close();
-                }));
-            });
+                            _isUpdatingSelf = false;
+                            if (!ok)
+                            {
+                                if (_txtTopUpdatePill != null)
+                                    _txtTopUpdatePill.Text = "↑ 发现 v" + info.LatestVersion + " · 点击重试";
+                                ShowSwiftDialog(
+                                    "热升级提示",
+                                    true,
+                                    "在线热升级未完成",
+                                    err,
+                                    null,
+                                    "您可直接在浏览器打开官网手动获取最新单文件版本。",
+                                    "打开官网",
+                                    "关闭",
+                                    null,
+                                    delegate(int webChoice)
+                                    {
+                                        if (webChoice == 1)
+                                        {
+                                            try { Process.Start(!string.IsNullOrEmpty(info.WebUrl) ? info.WebUrl : AutoUpdater.ProductAnchorUrl); } catch { }
+                                        }
+                                    });
+                                return;
+                            }
+
+                            // 升级包已通过 RSA-2048 + SHA-256 核验并就位：先释放单实例互斥锁，再拉起新版进程并退出当前窗口
+                            Program.ReleaseSingleInstanceMutex();
+                            try
+                            {
+                                Process.Start(new ProcessStartInfo
+                                {
+                                    FileName = currentExePath,
+                                    WorkingDirectory = System.IO.Path.GetDirectoryName(currentExePath) ?? "",
+                                    UseShellExecute = true
+                                });
+                            }
+                            catch { }
+                            Close();
+                        }));
+                    });
+                });
         }
 
         private Border BuildAboutModalOverlay()
@@ -7784,7 +9894,7 @@ namespace SwiftClean
             StackPanel verLine = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
             verLine.Children.Add(new TextBlock
             {
-                Text = "8.5.0",
+                Text = "8.6.0",
                 FontSize = 12.2,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x3F, 0x3F, 0x46))),
@@ -8094,6 +10204,7 @@ namespace SwiftClean
             StackPanel verRows = new StackPanel();
             string[][] logs = new string[][]
             {
+                new string[] { "8.6.0", "上线非系统盘「空间深度分析」冷文件透视、左侧四象限全同步、旋转球再次点击即停及轻盈白名单免扰机制", "2026-11-30" },
                 new string[] { "8.5.0", "上线多源免代理联网版本探针、RSA-2048 签名验真、顶栏提示胶囊与单文件 1 秒无黑框自替换升级", "2026-11-29" },
                 new string[] { "8.4.0", "ToC 发行加固：单 C 盘防假清理自适应、后台零冻结释放引擎、单实例防重入锁与高分屏长路径清单", "2026-11-29" },
                 new string[] { "8.3.0", "上线内嵌 Chromium 多分区纯缓存引擎、AI 改码冷快照与编辑时间轴治理及 9 重反向门禁", "2026-11-28" },
@@ -8374,6 +10485,50 @@ namespace SwiftClean
             {
                 SwitchNavPage("LAB");
             }
+            else if (statePreset == "scanning")
+            {
+                SwitchNavPage("CLEAN");
+                _isScanning = true;
+                if (_scanOrbBtn != null)
+                    _scanOrbBtn.SetScanning(true);
+                if (_txtHeroSubCaption != null)
+                    _txtHeroSubCaption.Text = "正在多线程扫描本机 C: 盘白名单（再次点击旋转球可停止）...";
+            }
+            else if (statePreset == "stagnant_scanning")
+            {
+                RunSynchronousStagnantScan("ALL", null, null);
+                _isScanningStagnant = true;
+                if (_scanOrbBtn != null)
+                    _scanOrbBtn.SetScanning(true);
+                RebuildWorkbenchList();
+            }
+            else if (statePreset == "stagnant" || statePreset == "stagnant_tag" || statePreset == "stagnant_whitelist" || statePreset == "recycle_modal")
+            {
+                RunSynchronousStagnantScan("ALL", null, null);
+                if (statePreset == "stagnant_tag" && _stagnantReport != null && _stagnantReport.Items.Count > 0)
+                {
+                    _expandedStagnantTagPath = _stagnantReport.Items[0].FullPath;
+                    RebuildWorkbenchList();
+                }
+                else if (statePreset == "stagnant_whitelist")
+                {
+                    _stagnantFilter = "WHITELIST";
+                    RebuildWorkbenchList();
+                }
+                else if (statePreset == "recycle_modal")
+                {
+                    StagnantItem targetItem = (_stagnantReport != null && _stagnantReport.Items.Count > 0)
+                        ? _stagnantReport.Items[0]
+                        : new StagnantItem
+                        {
+                            Name = "pp-requirement-agent 0727 V2.rar",
+                            FullPath = "D:\\Project-XERP\\pp-requirement-agent 0727 V2.rar",
+                            Bytes = 83781222L,
+                            IdleDays = 117
+                        };
+                    PromptStagnantRecycleItem(targetItem);
+                }
+            }
 
             Size sz = new Size(Width, Height);
             UIElement root = (UIElement)Content;
@@ -8418,8 +10573,13 @@ namespace SwiftClean
             }
             else if (statePreset == "scanning")
             {
-                _txtHeroSubCaption.Text = "正在多线程扫描本机 C: 盘全量开源白名单...";
+                _txtHeroSubCaption.Text = "正在多线程扫描本机 C: 盘白名单（再次点击旋转球可停止）...";
                 _kineticChamber.StepSimulationForCapture(0.30);
+                if (_scanOrbBtn != null) _scanOrbBtn.StepSimulationForCapture(0.42, true);
+            }
+            else if (statePreset == "stagnant_scanning")
+            {
+                _kineticChamber.StepSimulationForCapture(0.25);
                 if (_scanOrbBtn != null) _scanOrbBtn.StepSimulationForCapture(0.42, true);
             }
             else if (statePreset == "burst")

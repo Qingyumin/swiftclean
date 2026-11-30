@@ -265,12 +265,71 @@ namespace SwiftClean
 
         public static bool MoveFileToRecycleBin(string path)
         {
+            if (string.IsNullOrEmpty(path)) return false;
+            string normalized = path.Length > 3 ? path.TrimEnd('\\', '/') : path;
             SHFILEOPSTRUCTW op = new SHFILEOPSTRUCTW();
             op.wFunc = FO_DELETE;
-            op.pFrom = path + "\0\0";
+            op.pFrom = normalized + "\0\0";
             op.fFlags = (ushort)(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT);
             int ret = SHFileOperationW(ref op);
             return ret == 0 && !op.fAnyOperationsAborted;
+        }
+
+        public struct FastRawEntry
+        {
+            public string Name;
+            public bool IsDirectory;
+            public long Bytes;
+            public long LastWriteFileTimeUtc;
+            public long CreationFileTimeUtc;
+        }
+
+        /// <summary>
+        /// 单层内核级极速目录枚举（自动跳过软链 ReparsePoint 与云端占位符），供数据盘呆滞盘点引擎零 GC 遍历
+        /// </summary>
+        public static void EnumerateSingleDirFast(string dirPath, List<FastRawEntry> buffer)
+        {
+            buffer.Clear();
+            if (string.IsNullOrEmpty(dirPath)) return;
+            string clean = dirPath.Length > 3 ? dirPath.TrimEnd('\\') : dirPath;
+            string pattern = (clean.Length >= 240 && !clean.StartsWith(@"\\?\"))
+                ? (@"\\?\" + clean.TrimEnd('\\') + @"\*")
+                : (clean.TrimEnd('\\') + @"\*");
+
+            WIN32_FIND_DATAW_FAST fd;
+            IntPtr hFind = FindFirstFileExW(pattern, FindExInfoBasic, out fd, FindExSearchNameMatch, IntPtr.Zero, FIND_FIRST_EX_LARGE_FETCH);
+            if (hFind == IntPtr.Zero || hFind == new IntPtr(-1))
+                return;
+
+            try
+            {
+                do
+                {
+                    string name = fd.cFileName;
+                    if (string.IsNullOrEmpty(name) || name == "." || name == "..")
+                        continue;
+
+                    uint attr = fd.dwFileAttributes;
+                    if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                        continue;
+
+                    bool isDir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    if (!isDir && (attr & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_UNPINNED)) != 0)
+                        continue;
+
+                    FastRawEntry e;
+                    e.Name = name;
+                    e.IsDirectory = isDir;
+                    e.Bytes = isDir ? 0L : (((long)fd.nFileSizeHigh << 32) | (long)fd.nFileSizeLow);
+                    e.LastWriteFileTimeUtc = ((long)fd.ftLastWriteTimeHigh << 32) | (long)fd.ftLastWriteTimeLow;
+                    e.CreationFileTimeUtc = ((long)fd.ftCreationTimeHigh << 32) | (long)fd.ftCreationTimeLow;
+                    buffer.Add(e);
+                } while (FindNextFileW(hFind, out fd));
+            }
+            finally
+            {
+                FindClose(hFind);
+            }
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]

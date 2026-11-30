@@ -2,8 +2,10 @@
 build/signing/release-signing-private.xml
 *.old*
 *.new_*
+*.prev_*.bak
 
 # Keep large portable ZIP archives & test runs out of git tree (published via GitHub Releases)
 release/*.zip
 verification/
 screenshots/
+xiaohongshu/

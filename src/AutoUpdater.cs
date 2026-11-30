@@ -29,9 +29,9 @@ namespace SwiftClean
 
     public static class AutoUpdater
     {
-        public const string CurrentAppVersion = "8.5.0";
-        public const string StudioPortalUrl = "https://qingyumin.github.io/";
-        public const string ProductAnchorUrl = "https://qingyumin.github.io/#swiftclean";
+        public const string CurrentAppVersion = "8.6.0";
+        public const string StudioPortalUrl = "https://qingyumin.github.io/swiftclean/";
+        public const string ProductAnchorUrl = "https://qingyumin.github.io/swiftclean/";
 
         // 作者离线私钥对应的唯一 RSA-2048 验证公钥（私钥仅留存开发者本机，防 CDN/DNS 劫持投毒）
         public const string AuthorRsaPublicKeyXml =

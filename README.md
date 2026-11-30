@@ -6,14 +6,14 @@
 
 **极快 · 极准 · 极全 · 极轻 · 零残留**
 
-面向 Windows 10 / 11 的单文件原生系统盘（C: 盘）治理工具  
-融合 **开源验证白名单秒清 · 全盘盲区雷达 · 系统巨兽瘦身 · 无感跨盘搬家 · 跨盘后悔仓可撤回** 于一体
+面向 Windows 10 / 11 的单文件原生系统盘（C: 盘）与数据盘（D: / E: 盘）全栈空间治理工具  
+融合 **开源验证白名单秒清 · 非系统盘只读空间分析与白名单 · 全盘盲区雷达 · 系统巨兽瘦身 · 无感跨盘搬家 · 跨盘后悔仓可撤回** 于一体
 
-[![Version](https://img.shields.io/badge/version-v8.4.0-e11d48?style=flat-square)](#)
-[![Binary Size](https://img.shields.io/badge/single_exe-668_KB_(<1MB)-10b981?style=flat-square)](#)
+[![Version](https://img.shields.io/badge/version-v8.6.0-e11d48?style=flat-square)](#)
+[![Binary Size](https://img.shields.io/badge/single_exe-770_KB_(<1MB)-10b981?style=flat-square)](#)
 [![Platform](https://img.shields.io/badge/platform-Windows_10_%2F_11_(x64)-0ea5e9?style=flat-square)](#)
 [![Zero Dependency](https://img.shields.io/badge/runtime-Native_.NET_4.8_%2B_Win32_(Zero_Install)-6366f1?style=flat-square)](#)
-[![Safety Gate](https://img.shields.io/badge/safety_audit-52%2F52_Sandbox_%2B_9--Gate_Reverse_Verify-059669?style=flat-square)](#)
+[![Safety Gate](https://img.shields.io/badge/safety_audit-65%2F65_Sandbox_%2B_9--Gate_Reverse_Verify-059669?style=flat-square)](#)
 [![Background](https://img.shields.io/badge/background_daemon-0_Resident_%2F_0_Telemetry-18181b?style=flat-square)](#)
 
 [**📖 图文与动图使用手册 (HTML)**](docs/使用手册_敏清SwiftClean图文指南.html) · [**📘 Markdown 使用指南**](docs/USER_MANUAL.md) · [**⚡ 一键原生编译**](#-零依赖一键从源码编译) · [**🛡️ 安全与核心算法**](#-核心架构与算法创新)
@@ -22,7 +22,7 @@
 
 <img src="docs/images/gif_03_workspaces_tour.gif" width="920" alt="SwiftClean 四大工作台与内置手册动态巡礼" />
 
-<sub>▲ 单文件 <code>SwiftClean.exe</code>（602 KB）实机运行动图：四大工作台切换与左下角内置使用手册</sub>
+<sub>▲ 单文件 <code>SwiftClean.exe</code>（770 KB）实机运行动图：双盘顶栏切换、无边界风车龙卷风粒子球与四大工作区</sub>
 
 </div>
 
@@ -40,8 +40,8 @@ Windows 用户在清理 C 盘时长期面临两难困境：
 | :--- | :--- |
 | ⚡ **极快** | `FindExInfoBasic + LARGE_FETCH` 内核大缓冲枚举 + **自适应双层工作窃取分片共享缓存闭环** + **单次内核进程表快照**，实测全盘大目录透视仅需 **`~4.25 秒`**、7日追踪 **`~122 ms`**，全盘核验 **`4.77 万` 个文件仅需 `~8.0 秒`**。 |
 | 🎯 **极准** | **零虚标真实物理收益**：基于 `GetCompressedFileSizeW` 实测物理簇，首创 **MFT 硬链接饱和度精算**、**路径前缀字典树（Path-Prefix Trie）正交空间归因**与 **100B SQLite 头部空闲页探针**；内置 **9 重反向防误删核验**。 |
-| 🌐 **极全** | 一站式打通 **开源白名单清理** + **内嵌多分区 Chromium 结构签名纯缓存发现** + **AI 改码冷快照与编辑时间轴分层治理** + **SQLite 数据库空洞无损紧缩** + **已卸载孤儿 AppData 雷达** + **全盘大目录/查重/7日追凶** + **休眠/分页/VHDX 系统巨兽瘦身** + **飞书/微信/AI 模型跨盘无感搬家**。 |
-| 🪶 **极轻** | 单文件 **`649.5 KB`**（不足 `1 MB`），调用 Windows 10/11 原生内置 `.NET Framework 4.8 + DirectX WPF + winsqlite3.dll`，无需安装 `.NET Runtime`、`WebView2` 或任何第三方 DLL。 |
+| 🌐 **极全** | 一站式打通 **开源白名单清理** + **D:/E: 非系统盘只读空间分析与免扰白名单** + **内嵌多分区 Chromium 结构签名纯缓存发现** + **AI 改码冷快照与编辑时间轴分层治理** + **SQLite 数据库空洞无损紧缩** + **已卸载孤儿 AppData 雷达** + **全盘大目录/查重/7日追凶** + **休眠/分页/VHDX 系统巨兽瘦身** + **飞书/微信/AI 模型跨盘无感搬家**。 |
+| 🪶 **极轻** | 单文件 **`770.0 KB`**（不足 `1 MB`），调用 Windows 10/11 原生内置 `.NET Framework 4.8 + DirectX WPF + winsqlite3.dll`，无需安装 `.NET Runtime`、`WebView2` 或任何第三方 DLL。 |
 | 🍃 **零残留** | 免安装绿色即启，**零后台服务、零开机自启、零注册表垃圾、零联网遥测**；点右上角 `✕` 关窗即 100% 彻底退出进程，自检沙箱运行后自动清空临时痕迹。 |
 
 ---
