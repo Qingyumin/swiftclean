@@ -29,9 +29,46 @@ namespace SwiftClean
 
     public static class AutoUpdater
     {
-        public const string CurrentAppVersion = "8.7.0";
+        public const string CurrentAppVersion = "8.7.1";
         public const string StudioPortalUrl = "https://qingyumin.github.io/swiftclean/";
         public const string ProductAnchorUrl = "https://qingyumin.github.io/swiftclean/";
+        public const string OnlineManualUrl = "https://qingyumin.github.io/releases/swiftclean/manual.html";
+
+        /// <summary>
+        /// 解析图文动图使用手册目标：
+        /// 1) 仅当当前 exe 同级目录同时部署了完整离线便携包（含手册 HTML + images/ 图库文件夹）时，优先打开本地离线完整版；
+        /// 2) 单文件 SwiftClean.exe 或极速包（无本地 images/ 图包）默认直接跳转官网在线高清图文 + GIF 动图手册，实现 0 KB 体积增长与零裂图、零临时残留。
+        /// </summary>
+        public static string ResolveManualTarget(string exeDir, string sectionAnchor, out bool isRemoteUrl)
+        {
+            string cleanAnchor = string.IsNullOrEmpty(sectionAnchor) ? "" : sectionAnchor.Trim().TrimStart('#');
+            if (!string.IsNullOrEmpty(exeDir))
+            {
+                try
+                {
+                    string imgDir = Path.Combine(exeDir, "images");
+                    if (Directory.Exists(imgDir))
+                    {
+                        string[] localNames = new string[] { "使用手册_敏清SwiftClean图文指南.html", "UserManual.html" };
+                        for (int i = 0; i < localNames.Length; i++)
+                        {
+                            string candidate = Path.Combine(exeDir, localNames[i]);
+                            if (File.Exists(candidate))
+                            {
+                                isRemoteUrl = false;
+                                return candidate;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            isRemoteUrl = true;
+            return string.IsNullOrEmpty(cleanAnchor)
+                ? OnlineManualUrl
+                : (OnlineManualUrl + "#" + cleanAnchor);
+        }
 
         // 作者离线私钥对应的唯一 RSA-2048 验证公钥（私钥仅留存开发者本机，防 CDN/DNS 劫持投毒）
         public const string AuthorRsaPublicKeyXml =

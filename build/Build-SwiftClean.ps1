@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   敏清 SwiftClean v8.3 零外部依赖一键原生编译与沙箱自检脚本 (Windows 10/11 原生内置工具链)
 .DESCRIPTION
@@ -128,17 +128,6 @@ $donateResArg = if (Test-Path -LiteralPath $donateQrPath) { "/resource:$donateQr
 $docsDir = Join-Path $projectRoot 'docs'
 $manualHtmlName = ([string][char]0x4F7F + [char]0x7528 + [char]0x624B + [char]0x518C + "_" + [char]0x654F + [char]0x6E05 + "SwiftClean" + [char]0x56FE + [char]0x6587 + [char]0x6307 + [char]0x5357 + ".html")
 $manualHtmlSrc = Join-Path $docsDir $manualHtmlName
-$manualGzTemp = Join-Path $env:TEMP 'sc_embedded_manual.html.gz'
-$manualResArg = $null
-if (Test-Path -LiteralPath $manualHtmlSrc) {
-    $rawBytes = [System.IO.File]::ReadAllBytes($manualHtmlSrc)
-    $fsGz = [System.IO.File]::Create($manualGzTemp)
-    $gzOut = New-Object System.IO.Compression.GZipStream($fsGz, [System.IO.Compression.CompressionMode]::Compress)
-    $gzOut.Write($rawBytes, 0, $rawBytes.Length)
-    $gzOut.Close()
-    $fsGz.Close()
-    $manualResArg = "/resource:$manualGzTemp,SwiftClean.UserManualHtml.gz"
-}
 
 $manifestPath = Join-Path $PSScriptRoot 'app.manifest'
 $manifestArg = if (Test-Path -LiteralPath $manifestPath) { "/win32manifest:$manifestPath" } else { $null }
@@ -150,7 +139,6 @@ $manifestArg = if (Test-Path -LiteralPath $manifestPath) { "/win32manifest:$mani
     "/resource:$logoColorPath,SwiftClean.LogoColor.png" `
     "/resource:$logoWhitePath,SwiftClean.LogoWhite.png" `
     $donateResArg `
-    $manualResArg `
     "/r:$wpfDir\PresentationCore.dll" `
     "/r:$wpfDir\PresentationFramework.dll" `
     "/r:$wpfDir\WindowsBase.dll" `
@@ -158,10 +146,6 @@ $manifestArg = if (Test-Path -LiteralPath $manifestPath) { "/win32manifest:$mani
     "/r:System.Management.dll" `
     "/r:System.Web.Extensions.dll" `
     $srcFiles
-
-if (Test-Path -LiteralPath $manualGzTemp) {
-    Remove-Item -LiteralPath $manualGzTemp -Force -ErrorAction SilentlyContinue
-}
 
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exePath)) {
     throw "csc.exe compilation failed with exit code $LASTEXITCODE"
@@ -191,7 +175,7 @@ $releaseDir = Join-Path $projectRoot 'release'
 New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
 $stageParent = Join-Path $env:TEMP 'SwiftClean_Portable_Stage'
 if (Test-Path $stageParent) { Remove-Item -LiteralPath $stageParent -Recurse -Force }
-$stageDir = Join-Path $stageParent 'SwiftClean_v8.7_Portable'
+$stageDir = Join-Path $stageParent 'SwiftClean_v8.7.1_Portable'
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
 Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir 'SwiftClean.exe') -Force
@@ -209,13 +193,13 @@ if (Test-Path -LiteralPath $docsImagesSrc) {
     Copy-Item -LiteralPath $docsImagesSrc -Destination (Join-Path $stageDir 'images') -Recurse -Force
 }
 
-$zipName = "SwiftClean_v8.7_Portable.zip"
+$zipName = "SwiftClean_v8.7.1_Portable.zip"
 $zipPath = Join-Path $releaseDir $zipName
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory($stageParent, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false, [System.Text.Encoding]::UTF8)
 if (Test-Path $stageParent) { Remove-Item -LiteralPath $stageParent -Recurse -Force -ErrorAction SilentlyContinue }
-$cnName = ([string][char]0x654F + [char]0x6E05 + "SwiftClean_v8.7_" + [char]0x7EFF + [char]0x8272 + [char]0x514D + [char]0x5B89 + [char]0x88C5 + [char]0x4FBF + [char]0x643A + [char]0x7248 + ".zip")
+$cnName = ([string][char]0x654F + [char]0x6E05 + "SwiftClean_v8.7.1_" + [char]0x7EFF + [char]0x8272 + [char]0x514D + [char]0x5B89 + [char]0x88C5 + [char]0x4FBF + [char]0x643A + [char]0x7248 + ".zip")
 $cnZipPath = Join-Path $releaseDir $cnName
 Copy-Item -LiteralPath $zipPath -Destination $cnZipPath -Force
 $zipFi = Get-Item -LiteralPath $cnZipPath
@@ -224,13 +208,13 @@ Write-Host ("  -> Portable ZIP ready: {0} ({1:N1} KB / {2:N0} bytes)" -f $cnZipP
 # Also generate ultra-light single-exe Lite ZIP (~400 KB) for instant sharing
 $liteStageParent = Join-Path $env:TEMP 'SwiftClean_Lite_Stage'
 if (Test-Path $liteStageParent) { Remove-Item -LiteralPath $liteStageParent -Recurse -Force }
-$liteStageDir = Join-Path $liteStageParent 'SwiftClean_v8.7_Lite'
+$liteStageDir = Join-Path $liteStageParent 'SwiftClean_v8.7.1_Lite'
 New-Item -ItemType Directory -Path $liteStageDir -Force | Out-Null
 Copy-Item -LiteralPath $exePath -Destination (Join-Path $liteStageDir 'SwiftClean.exe') -Force
 if (Test-Path -LiteralPath $guideSrc) {
     Copy-Item -LiteralPath $guideSrc -Destination (Join-Path $liteStageDir 'README_QuickStart.txt') -Force
 }
-$liteZipPath = Join-Path $releaseDir 'SwiftClean_v8.7_Lite.zip'
+$liteZipPath = Join-Path $releaseDir 'SwiftClean_v8.7.1_Lite.zip'
 if (Test-Path -LiteralPath $liteZipPath) { Remove-Item -LiteralPath $liteZipPath -Force }
 [System.IO.Compression.ZipFile]::CreateFromDirectory($liteStageParent, $liteZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false, [System.Text.Encoding]::UTF8)
 if (Test-Path $liteStageParent) { Remove-Item -LiteralPath $liteStageParent -Recurse -Force -ErrorAction SilentlyContinue }

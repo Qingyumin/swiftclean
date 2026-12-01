@@ -14,8 +14,8 @@ using System.Windows;
 [assembly: AssemblyCompany("达芬奇Vincent")]
 [assembly: AssemblyProduct("敏清 SwiftClean")]
 [assembly: AssemblyCopyright("Copyright © 2026 达芬奇Vincent. Permanent Freeware.")]
-[assembly: AssemblyVersion("8.7.0.0")]
-[assembly: AssemblyFileVersion("8.7.0.0")]
+[assembly: AssemblyVersion("8.7.1.0")]
+[assembly: AssemblyFileVersion("8.7.1.0")]
 
 namespace SwiftClean
 {
@@ -1480,18 +1480,15 @@ namespace SwiftClean
                 RecordAssert(log, false, "T49 v8.3 第九重反向防误删门禁 [I-9] 验证前置候选缺失", ref passed, ref failed);
             }
 
-            // T50: 验证本地 HTML 使用手册三层容错解析器与单文件内嵌 GZip 手册自解压兜底（修复 Windows 11 无 file:// 协议关联及裸 exe 独立运行）
+            // T50: 验证默认 HTML 浏览器 AssocQueryStringW 解析器与官网/便携包双模手册路由
             string resolvedBrowser = Win32Native.ResolveDefaultHtmlBrowserExecutable();
-            string tempManualExtract = Path.Combine(rangeRoot, "Extracted_Standalone_Manual.html");
-            string unpackedManual = Win32Native.ExtractEmbeddedUserManualFallback(tempManualExtract);
-            bool manualValid = !string.IsNullOrEmpty(unpackedManual) &&
-                               File.Exists(unpackedManual) &&
-                               new FileInfo(unpackedManual).Length > 25000 &&
-                               File.ReadAllText(unpackedManual, Encoding.UTF8).IndexOf("敏清 SwiftClean", StringComparison.Ordinal) >= 0;
+            bool manualRouteRemote;
+            string manualRouteUrl = AutoUpdater.ResolveManualTarget(rangeRoot, "ch1", out manualRouteRemote);
             RecordAssert(
                 log,
-                !string.IsNullOrEmpty(resolvedBrowser) && File.Exists(resolvedBrowser) && manualValid,
-                "T50 v8.3 使用手册零障碍打开验证：AssocQueryStringW 默认浏览器解析 + 单文件内嵌 GZip 离线手册自解压兜底",
+                !string.IsNullOrEmpty(resolvedBrowser) && File.Exists(resolvedBrowser) &&
+                manualRouteRemote && manualRouteUrl == "https://qingyumin.github.io/releases/swiftclean/manual.html#ch1",
+                "T50 v8.7.1 使用手册零障碍打开验证：AssocQueryStringW 默认浏览器解析 + 官网在线图文手册精准锚点直达",
                 ref passed,
                 ref failed);
 
@@ -1971,6 +1968,32 @@ namespace SwiftClean
                     log,
                     updVisible && updLines == 3 && updDismissed,
                     string.Format("T66 v8.7 原生纸感版本升级卡片（完整渲染 {0} 条多行更新亮点 + 无双层叠压）闭环验证", updLines),
+                    ref passed,
+                    ref failed);
+
+                // T67: v8.7.1 图文手册双模路由（单文件直达官网在线版 + 完整便携包自动识别同目录离线版 + EXE 体积零膨胀门禁）
+                string bareExeSandbox = Path.Combine(stagSandbox, "bare_exe_desk");
+                string fullBundleSandbox = Path.Combine(stagSandbox, "full_portable_bundle");
+                Directory.CreateDirectory(bareExeSandbox);
+                Directory.CreateDirectory(Path.Combine(fullBundleSandbox, "images"));
+                File.WriteAllText(Path.Combine(fullBundleSandbox, "UserManual.html"), "<html>manual</html>", Encoding.UTF8);
+                // 即使单文件同目录散落了无 images/ 的残缺 HTML，也应智能走官网在线完整图文+GIF 版，杜绝裂图
+                File.WriteAllText(Path.Combine(bareExeSandbox, "UserManual.html"), "<html>no-images</html>", Encoding.UTF8);
+
+                bool bareIsRemote;
+                string bareTarget = AutoUpdater.ResolveManualTarget(bareExeSandbox, "ch6", out bareIsRemote);
+                bool bundleIsRemote;
+                string bundleTarget = AutoUpdater.ResolveManualTarget(fullBundleSandbox, "ch6", out bundleIsRemote);
+                long selfExeBytes = new FileInfo(Assembly.GetExecutingAssembly().Location).Length;
+
+                RecordAssert(
+                    log,
+                    bareIsRemote &&
+                    bareTarget == "https://qingyumin.github.io/releases/swiftclean/manual.html#ch6" &&
+                    !bundleIsRemote &&
+                    bundleTarget.EndsWith("UserManual.html", StringComparison.OrdinalIgnoreCase) &&
+                    selfExeBytes <= 797696L,
+                    string.Format("T67 v8.7.1 图文手册双模路由（单文件跳官网高清版 · 便携包开离线版）与 EXE 零增肥门禁 ({0:F1} KB)", selfExeBytes / 1024.0),
                     ref passed,
                     ref failed);
             }

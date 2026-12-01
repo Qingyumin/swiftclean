@@ -8723,46 +8723,24 @@ namespace SwiftClean
             try
             {
                 string exeDir = AppDomain.CurrentDomain.BaseDirectory;
-                string[] candidates = new string[]
-                {
-                    System.IO.Path.Combine(exeDir, "使用手册_敏清SwiftClean图文指南.html"),
-                    System.IO.Path.Combine(exeDir, "UserManual.html"),
-                    System.IO.Path.Combine(exeDir, "docs\\使用手册_敏清SwiftClean图文指南.html"),
-                    System.IO.Path.GetFullPath(System.IO.Path.Combine(exeDir, "..\\docs\\使用手册_敏清SwiftClean图文指南.html")),
-                    System.IO.Path.GetFullPath(System.IO.Path.Combine(exeDir, "..\\使用手册_敏清SwiftClean图文指南.html"))
-                };
+                bool isRemoteUrl;
+                string target = AutoUpdater.ResolveManualTarget(exeDir, sectionAnchor, out isRemoteUrl);
 
-                string foundHtml = null;
-                for (int i = 0; i < candidates.Length; i++)
+                bool launched = isRemoteUrl
+                    ? Win32Native.LaunchWebUrl(target)
+                    : Win32Native.LaunchLocalHtmlDocument(target, sectionAnchor);
+
+                if (launched && _txtOpenHtmlBtnLabel != null)
                 {
-                    if (File.Exists(candidates[i]))
+                    _txtOpenHtmlBtnLabel.Text = isRemoteUrl ? "✓ 已在浏览器打开官网手册" : "✓ 已打开同目录离线手册";
+                    DispatcherTimer t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
+                    t.Tick += delegate
                     {
-                        foundHtml = candidates[i];
-                        break;
-                    }
-                }
-
-                // 若用户仅单独复制了单文件 SwiftClean.exe（如放到桌面或在压缩包预览中直接双击运行），自动从内嵌 GZip 资源释放离线手册
-                if (string.IsNullOrEmpty(foundHtml))
-                {
-                    foundHtml = Win32Native.ExtractEmbeddedUserManualFallback(null);
-                }
-
-                if (!string.IsNullOrEmpty(foundHtml))
-                {
-                    bool launched = Win32Native.LaunchLocalHtmlDocument(foundHtml, sectionAnchor);
-                    if (launched && _txtOpenHtmlBtnLabel != null)
-                    {
-                        _txtOpenHtmlBtnLabel.Text = "✓ 已在默认浏览器打开手册";
-                        DispatcherTimer t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
-                        t.Tick += delegate
-                        {
-                            t.Stop();
-                            if (_txtOpenHtmlBtnLabel != null)
-                                _txtOpenHtmlBtnLabel.Text = "打开高清截图 + GIF 动图手册 ↗";
-                        };
-                        t.Start();
-                    }
+                        t.Stop();
+                        if (_txtOpenHtmlBtnLabel != null)
+                            _txtOpenHtmlBtnLabel.Text = "打开在线图文 + GIF 手册 ↗";
+                    };
+                    t.Start();
                 }
             }
             catch { }
@@ -8840,7 +8818,7 @@ namespace SwiftClean
             });
             titleStack.Children.Add(new TextBlock
             {
-                Text = "点击左侧目录切换各界面详解 · 点击右侧红色按钮可在浏览器查看带高清截图与 GIF 动图的完整版",
+                Text = "左侧切换 6 章离线速查详解 · 点击右侧红色按钮在浏览器打开官网在线高清截图与 GIF 动图手册",
                 FontSize = 11.2,
                 Foreground = Freeze(new SolidColorBrush(Color.FromRgb(0x71, 0x71, 0x7A))),
                 Margin = new Thickness(0, 3, 0, 0)
@@ -8850,7 +8828,7 @@ namespace SwiftClean
 
             _txtOpenHtmlBtnLabel = new TextBlock
             {
-                Text = "打开高清截图 + GIF 动图手册 ↗",
+                Text = "打开在线图文 + GIF 手册 ↗",
                 FontSize = 11.8,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = Brushes.White
@@ -8932,7 +8910,7 @@ namespace SwiftClean
                 new string[] { "03 · 共识清理工作台", "后悔仓开关 · 明细抽屉 · WOF" },
                 new string[] { "04 · 全盘透视与查重雷达", "未知大目录 · 重复包 · 7日追凶" },
                 new string[] { "05 · 存储扩展实验室", "休眠分页调优 · 飞书微信搬D盘" },
-                new string[] { "06 · 后悔归位与安全铁锁", "原路还原 · 断电自愈 · 7重门禁" }
+                new string[] { "06 · 后悔归位与安全铁锁", "原路还原 · 断电自愈 · 9重门禁" }
             };
 
             _manualTocBorders.Clear();
@@ -9021,10 +8999,10 @@ namespace SwiftClean
             if (idx == 0)
             {
                 heading = "第一章 · 三步极速上手（零学习成本安全释放 C 盘）";
-                intro = "敏清 SwiftClean 免安装、零后台常驻。双击启动即自动完成本机 C: 盘白名单扫描与 7 重反向安全自检：";
+                intro = "敏清 SwiftClean 免安装、零后台常驻。双击启动即自动完成本机 C: 盘白名单扫描与 9 重反向安全自检：";
                 items = new string[][]
                 {
-                    new string[] { "第 1 步 · 看绿标确认零误伤", "启动约 7 秒完成扫描后，清单右上角会出现绿色「✓ 已反向核验 X,XXX 个命中项 · 7 重防误删门禁 100% 零误伤通过」。默认勾选的 S+A 级均为浏览器/系统/开发工具纯缓存。" },
+                    new string[] { "第 1 步 · 看绿标确认零误伤", "启动约 7 秒完成扫描后，清单右上角会出现绿色「✓ 已反向核验 X,XXX 个命中项 · 9 重防误删门禁 100% 零误伤通过」。默认勾选的 S+A 级均为浏览器/系统/开发工具纯缓存。" },
                     new string[] { "第 2 步 · 按住或点击「⚡ 一键放心清理」", "默认开启「跨盘后悔舱保护（可撤回）」，可逆项自动移入空间充裕的 D: 盘隔离保护 14 天，常用软件静态组件采用 Win10/11 内核 WOF 无损瘦身（不删任何文件，软件照常秒开）。" },
                     new string[] { "第 3 步 · 发现空间仍不够？去「全盘透视」与「存储扩展」", "左侧第 2 个雷达图标查看哪些未知大文件夹/重复包偷占了 C 盘；左侧第 4 个六边形图标可一键把休眠文件减半、把飞书/微信/大模型无感搬到 D: 盘（原软件完全无感知）。" },
                     new string[] { "其他盘也塞满了旧大文件？点右上角「空间分析」", "顶栏右侧可一键切换至「D:/E: 空间分析」。系统以只读模式识别长期不用的旧安装包、解压双份压缩包与闲置工程依赖；重要合同或老照片可一键打标签加入白名单，后续永不打扰。" }
@@ -9079,13 +9057,13 @@ namespace SwiftClean
             }
             else
             {
-                heading = "第六章 · 后悔归位中心与 7 重防误删安全铁锁";
+                heading = "第六章 · 后悔归位中心与 9 重防误删安全铁锁";
                 intro = "哪怕点错也不怕 —— 行业独创预写日志（WAL）断电自愈后悔仓与每次扫描自动反向取证门禁：";
                 items = new string[][]
                 {
                     new string[] { "批次时间轴与「一键原路归位」", "所有经后悔仓隔离的文件按批次记录原始路径、大小与到期倒计时（默认守护 14 天）。点击「原路归位」自动还原文件与原始修改时间；若原位置后来新建了同名更新文件，旧文件会自动附加「(后悔仓归位)」后缀并存，绝不覆盖您的新工作成果！" },
                     new string[] { "到期释放提醒与「彻底删除释放」", "超过 14 天确认软件与工作一切正常后，可点击单批次「彻底释放」或顶栏「一键清空到期批次」，真正腾出 D: 盘空间；亦可通过「更改后悔仓盘符」指定任意本地 NTFS 大盘。" },
-                    new string[] { "每次扫描自动执行的 7 重反向自检门禁", "引擎对每次命中结果自动反向核验：[1] L0 系统引导/聊天库/设计原稿零混入 · [2] 24h 内热临时块与 14 天内 .NET 单文件运行库零混入 · [3] .lock/.pid 进程锁哨兵零触碰 · [4] NTFS $I30 实时时间戳防伪 · [5] WOF 已压文件零复扫虚标 · [6] MFT 硬链接饱和度精算 · [7] AppData 运行组件查重铁锁保护。" }
+                    new string[] { "每次扫描自动执行的 9 重反向自检门禁", "引擎对每次命中结果自动反向核验：[1] L0 系统引导/聊天库/设计原稿零混入 · [2] 24h 内热临时块与 14 天内 .NET 单文件运行库零混入 · [3] .lock/.pid 进程锁哨兵零触碰 · [4] NTFS $I30 实时时间戳防伪 · [5] WOF 已压文件零复扫虚标 · [6] MFT 硬链接饱和度精算 · [7] AppData 运行组件查重铁锁 · [8] SQLite 空闲页只读紧缩防锁库 · [9] 内嵌 Chromium 登录态/Cookies 与 AI 记忆库硬剥离。" }
                 };
             }
 
@@ -9149,7 +9127,7 @@ namespace SwiftClean
                 Cursor = Cursors.Hand,
                 Child = new TextBlock
                 {
-                    Text = "💡 想边看界面标注图与 GIF 动态操作演示边对照？点击此处在浏览器打开《敏清 SwiftClean 高清图文使用手册》对应章节 ↗",
+                    Text = "💡 想边看界面标注图与 GIF 动态操作演示边对照？点击此处打开官网《敏清 SwiftClean 在线高清图文手册》对应章节 ↗",
                     FontSize = 11.5,
                     FontWeight = FontWeights.Medium,
                     Foreground = BrCrimson,
@@ -10618,6 +10596,7 @@ namespace SwiftClean
             StackPanel verRows = new StackPanel();
             string[][] logs = new string[][]
             {
+                new string[] { "8.7.1", "图文手册升级双模路由（单文件直达官网在线高清图文+GIF手册，完整便携包自动识别同目录离线版，EXE零增肥）", "2026-12-01" },
                 new string[] { "8.7.0", "上线启动后主动纸感版本升级卡片、多行完整更新亮点清单、行内验签进度条与翠绿顶栏升级胶囊", "2026-11-30" },
                 new string[] { "8.6.0", "上线非系统盘「空间深度分析」冷文件透视、左侧四象限全同步、旋转球再次点击即停及轻盈白名单免扰机制", "2026-11-30" },
                 new string[] { "8.5.0", "上线多源免代理联网版本探针、RSA-2048 签名验真、顶栏提示胶囊与单文件 1 秒无黑框自替换升级", "2026-11-29" },

@@ -3097,6 +3097,36 @@ namespace SwiftClean
             }
         }
 
+        public static bool LaunchWebUrl(string httpsUrl)
+        {
+            if (string.IsNullOrEmpty(httpsUrl)) return false;
+
+            try
+            {
+                string browserExe = ResolveDefaultHtmlBrowserExecutable();
+                if (!string.IsNullOrEmpty(browserExe) && File.Exists(browserExe))
+                {
+                    ProcessStartInfo psiBrowser = new ProcessStartInfo(browserExe, "\"" + httpsUrl + "\"");
+                    psiBrowser.UseShellExecute = false;
+                    Process p = Process.Start(psiBrowser);
+                    if (p != null) return true;
+                }
+            }
+            catch { }
+
+            try
+            {
+                ProcessStartInfo psiShell = new ProcessStartInfo(httpsUrl);
+                psiShell.UseShellExecute = true;
+                Process.Start(psiShell);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         // =========================================================================
         // v8.4 ToC 发行级单实例防重入唤醒锁（防止双击启动双进程并发操作同一缓存簇）
         // =========================================================================

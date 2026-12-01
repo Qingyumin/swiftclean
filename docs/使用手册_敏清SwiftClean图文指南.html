@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>敏清 SwiftClean v8.4 · 官方图文与动图使用手册</title>
+<title>敏清 SwiftClean v8.7 · 官方图文与动图使用手册</title>
 <style>
   :root {
     --bg: #ebe7e4;
@@ -325,7 +325,7 @@
       <div class="brand-badge">S</div>
       <div>
         <div class="brand-title">敏清 SwiftClean</div>
-        <div class="brand-sub">v8.3 官方图文与动图手册</div>
+        <div class="brand-sub">v8.7 官方图文与动图手册</div>
       </div>
     </div>
 
@@ -589,7 +589,7 @@
           <tr><th style="width:280px">常见疑问</th><th>权威解答</th></tr>
         </thead>
         <tbody>
-          <tr><td><strong>Q1：清理后会不会导致电脑蓝屏、开不了机，或者把软件删坏？</strong></td><td><strong>绝不会。</strong>第一，开机引导区（EFI/BCD/System32/*.sys）、注册表在册 MSI 安装源、AppData 运行组件均被编译期 L0 硬锁物理屏蔽；第二，每次扫描结束自动执行 7 重反向安全核验；第三，默认开启跨盘后悔仓保护。上线前每次构建均通过 41 项沙箱自动化测试与 17 枚高危金丝雀 SHA-256 零误伤校验。</td></tr>
+          <tr><td><strong>Q1：清理后会不会导致电脑蓝屏、开不了机，或者把软件删坏？</strong></td><td><strong>绝不会。</strong>第一，开机引导区（EFI/BCD/System32/*.sys）、注册表在册 MSI 安装源、AppData 运行组件均被编译期 L0 硬锁物理屏蔽；第二，每次扫描结束自动执行 9 重反向安全核验；第三，默认开启跨盘后悔仓保护。上线前每次构建均通过 67 项沙箱自动化测试与高危金丝雀 SHA-256 零误伤校验。</td></tr>
           <tr><td><strong>Q2：清理微信/企微/飞书项，会把我的聊天记录或收到的合同删掉吗？</strong></td><td><strong>绝不会。</strong>默认勾选的仅是缩略图渲染缓存与已完成升级的旧版升级包（<code>*-updater</code>）；聊天数据库（<code>Msg / db_storage</code>）及接收的 Word / Excel / PDF / CAD 文档属于 L0 铁锁禁区，引擎连勾选项都不会生成。</td></tr>
           <tr><td><strong>Q3：如果我清理完后在原文件夹新建了同名文件，再点「原路归位」会覆盖我的新文件吗？</strong></td><td><strong>不会覆盖！</strong>敏清具备归位冲突保护：若检测到原路径已有修改时间更新的同名文件，您的新文件 100% 保留不动，后悔仓里的旧文件会自动改名为 <code>文件名 (后悔仓归位_批次号).扩展名</code> 并存还原。</td></tr>
           <tr><td><strong>Q4：清理或跨盘搬家到一半突然电脑断电/死机怎么办？</strong></td><td>敏清内置数据库级 <strong>WAL 预写事务日志</strong>（<code>manifest.wal.tsv</code>）与搬家原位备份锁（<code>._sc_migrating_bak</code>）。下次打开软件时会自动扫描并对账自愈，绝不丢文件。</td></tr>
@@ -611,16 +611,23 @@
 </div>
 
 <script>
-  // 单文件独立释放或无图预览模式优雅降级（隐藏缺失图片裂图框，保留图注与完整正文）
+  // 若单文件 HTML 本地缺少 images/ 目录：联网时自动回源加载官网 CDN 高清原图与 GIF，纯离线时优雅显示文字说明（零裂图）
+  var CDN_IMG_BASE = 'https://qingyumin.github.io/releases/swiftclean/';
   document.querySelectorAll('.figure img').forEach(function(img) {
     img.addEventListener('error', function() {
+      var rawAttr = img.getAttribute('src') || '';
+      if (!img.dataset.cdnRetried && rawAttr.indexOf('images/') === 0) {
+        img.dataset.cdnRetried = '1';
+        img.src = CDN_IMG_BASE + rawAttr;
+        return;
+      }
       img.style.display = 'none';
       var fig = img.closest('.figure');
       if (fig && !fig.querySelector('.standalone-img-hint')) {
         var hint = document.createElement('div');
         hint.className = 'standalone-img-hint';
         hint.style.cssText = 'padding:12px 16px;background:#f8fafc;color:#64748b;font-size:12px;border-bottom:1px dashed #e2e8f0;';
-        hint.textContent = '📷 实机界面演示图（完整解压绿色便携包或置于 docs 同级目录即可查看高清原图与 GIF 动图）';
+        hint.textContent = '📷 实机界面演示图（联网状态下自动加载官网高清图与 GIF；纯离线环境请使用完整便携包查看）';
         fig.insertBefore(hint, fig.firstChild);
       }
     });
