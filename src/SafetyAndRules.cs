@@ -24,6 +24,8 @@ namespace SwiftClean
 
         public string[] RelativeProbePaths { get; set; }
         public string[] SystemProbePaths { get; set; }
+        public string[] RelativeProbeFiles { get; set; }
+        public string[] SystemProbeFiles { get; set; }
         public string[] ChromiumUserDataRelPaths { get; set; }
         /// <summary>v8.3 嵌入式多分区 Chromium/CEF/WebView2 宿主根目录（按分区结构指纹递归验真后仅提取纯缓存）</summary>
         public string[] ChromiumPartitionHostRelPaths { get; set; }
@@ -82,6 +84,11 @@ namespace SwiftClean
             "\\sync data\\",
             "\\memory-tool\\",
             "\\chat-session-resources\\",
+            "\\com.lveditor.draft\\",
+            "\\jianyingpro\\user data\\projects\\",
+            "\\capcut\\user data\\projects\\",
+            "\\cloudmusic\\music\\",
+            "\\qqmusic\\song\\",
             "\\.git\\",
             "\\.svn\\",
             "\\.ssh\\",
@@ -102,6 +109,10 @@ namespace SwiftClean
             "favicons",
             "state.vscdb",
             "state.vscdb.backup",
+            "draft_content.json",
+            "draft_meta_info.json",
+            "draft_agency_config.json",
+            "baidunetdiskdata.db",
             "bootmgr",
             "bootnxt",
             "bcd",
@@ -363,6 +374,96 @@ namespace SwiftClean
                     lockReason = "程序运行动态库/资源包组件 · 自动保护免删";
                     return false;
                 }
+            }
+
+            return true;
+        }
+
+        private static readonly string[] STATIC_IMMUTABLE_HARDLINK_EXTS = new string[]
+        {
+            ".exe", ".msi", ".msix", ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".xz", ".zst",
+            ".iso", ".dmg", ".pkg", ".gguf", ".safetensors", ".onnx",
+            ".mp4", ".mov", ".mkv", ".avi", ".mp3", ".flac", ".wav"
+        };
+
+        /// <summary>
+        /// P2-1: 判定同内容重复副本是否允许执行「NTFS 原子硬链接无损合并（保留双端路径与文件名，物理簇合一）」。
+        /// 铁律：严禁合并可变数据库（.db/.sqlite/.vhdx）、可编辑办公原稿（.docx/.xlsx/.psd/.fig）及系统/AppData 运行组件，
+        /// 仅允许同 NTFS 卷内的静态安装包、归档压缩包、只读 AI 模型权重包与冷音视频媒体。
+        /// </summary>
+        public static bool IsSafeDuplicateForHardlinkMerge(string duplicatePath, string masterPath, out string rejectReason)
+        {
+            rejectReason = null;
+            if (string.IsNullOrEmpty(duplicatePath) || string.IsNullOrEmpty(masterPath))
+            {
+                rejectReason = "路径为空";
+                return false;
+            }
+
+            string fullDup, fullMaster;
+            try
+            {
+                fullDup = Path.GetFullPath(duplicatePath);
+                fullMaster = Path.GetFullPath(masterPath);
+            }
+            catch
+            {
+                rejectReason = "非法文件路径";
+                return false;
+            }
+
+            if (string.Equals(fullDup, fullMaster, StringComparison.OrdinalIgnoreCase))
+            {
+                rejectReason = "同一文件路径无需合并";
+                return false;
+            }
+
+            string rootDup = Path.GetPathRoot(fullDup) ?? "";
+            string rootMaster = Path.GetPathRoot(fullMaster) ?? "";
+            if (!string.Equals(rootDup, rootMaster, StringComparison.OrdinalIgnoreCase))
+            {
+                rejectReason = "跨盘符文件不支持同卷 NTFS 硬链接合并";
+                return false;
+            }
+
+            string lowDup = fullDup.Replace('/', '\\').ToLowerInvariant();
+            string lowMaster = fullMaster.Replace('/', '\\').ToLowerInvariant();
+            int sbIdxDup = lowDup.IndexOf("\\swiftclean_targetrange", StringComparison.Ordinal);
+            string effDup = sbIdxDup >= 0 ? lowDup.Substring(sbIdxDup + "\\swiftclean_targetrange".Length) : lowDup;
+            int sbIdxMas = lowMaster.IndexOf("\\swiftclean_targetrange", StringComparison.Ordinal);
+            string effMas = sbIdxMas >= 0 ? lowMaster.Substring(sbIdxMas + "\\swiftclean_targetrange".Length) : lowMaster;
+
+            string[] forbiddenZones = new string[]
+            {
+                "\\windows\\", "\\program files\\", "\\program files (x86)\\", "\\programdata\\",
+                "\\windowsapps\\", "\\appdata\\", "\\node_modules\\", "\\.vscode\\", "\\.cursor\\",
+                "\\.copilot\\", "\\.dsh\\", "\\.dsh-home\\", "\\$recycle.bin\\", "\\system volume information\\"
+            };
+            for (int i = 0; i < forbiddenZones.Length; i++)
+            {
+                if (effDup.IndexOf(forbiddenZones[i], StringComparison.Ordinal) >= 0 ||
+                    effMas.IndexOf(forbiddenZones[i], StringComparison.Ordinal) >= 0)
+                {
+                    rejectReason = "命中系统或软件私有运行区，禁止硬链接合并";
+                    return false;
+                }
+            }
+
+            string ext = (Path.GetExtension(lowDup) ?? "").ToLowerInvariant();
+            bool extAllowed = false;
+            for (int i = 0; i < STATIC_IMMUTABLE_HARDLINK_EXTS.Length; i++)
+            {
+                if (string.Equals(ext, STATIC_IMMUTABLE_HARDLINK_EXTS[i], StringComparison.Ordinal))
+                {
+                    extAllowed = true;
+                    break;
+                }
+            }
+
+            if (!extAllowed)
+            {
+                rejectReason = "仅对静态安装包、压缩归档、只读大模型权重与音视频开放硬链合并，可变数据库与可编辑文档严格隔离";
+                return false;
             }
 
             return true;
@@ -667,29 +768,39 @@ namespace SwiftClean
             {
                 RuleId = "#OS-CRASH-WER",
                 DomainKey = "SYS",
-                Title = "应用崩溃转储、内核 LiveKernelReports 与 WER 错误报告",
-                ShortTitle = "程序崩溃转储与 WER 报告",
-                ShortTag = "BleachBit · PrivaZer",
-                SafetyPromise = "历史崩溃内存快照与错误队列，清理对系统运行零负面影响",
+                Title = "蓝屏内核转储 (MEMORY.DMP / Minidump)、LiveKernelReports 与 WER 错误报告",
+                ShortTitle = "蓝屏 MEMORY.DMP 与程序崩溃转储",
+                ShortTag = "Cleanmgr · BleachBit",
+                SafetyPromise = "历史蓝屏全量内存快照 (MEMORY.DMP) 与崩溃转储队列，清理对系统运行零负面影响",
                 Category = "系统官方瞬态项",
-                VerifiedSources = "Windows Cleanmgr + BleachBit + PrivaZer 三方验证",
+                VerifiedSources = "Windows Cleanmgr 系统错误内存转储 + BleachBit + PrivaZer 三方验证",
                 Channel = ReclaimChannel.DirectShred,
                 ChannelBadge = "共识秒清",
-                ProofTemplate = "清理历史 .dmp 崩溃转储与 WER ReportQueue/ReportArchive 历史报告",
-                FuseTitle = "纯历史诊断产物放行",
-                FuseDetail = "释放程序异常退出时自动生成的数百 MB 内存 Dump 文件。",
+                ProofTemplate = "清理 C:\\Windows\\MEMORY.DMP、Minidump\\*.dmp、应用 CrashDumps 与 WER 历史队列",
+                FuseTitle = "纯历史诊断转储放行",
+                FuseDetail = "单次蓝屏残留的 MEMORY.DMP 常达 2~16 GB，安全释放后立即腾出大片 C 盘空间。",
                 RelativeProbePaths = new string[]
                 {
                     "AppData\\Local\\CrashDumps",
                     "AppData\\Local\\Microsoft\\Windows\\WER\\ReportArchive",
-                    "AppData\\Local\\Microsoft\\Windows\\WER\\ReportQueue"
+                    "AppData\\Local\\Microsoft\\Windows\\WER\\ReportQueue",
+                    "Windows\\Minidump"
                 },
                 SystemProbePaths = new string[]
                 {
                     "C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportArchive",
                     "C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportQueue",
                     "C:\\Windows\\LiveKernelReports",
+                    "C:\\Windows\\Minidump",
                     "C:\\Windows\\Logs\\CBS"
+                },
+                RelativeProbeFiles = new string[]
+                {
+                    "Windows\\MEMORY.DMP"
+                },
+                SystemProbeFiles = new string[]
+                {
+                    "C:\\Windows\\MEMORY.DMP"
                 }
             });
 
@@ -1140,6 +1251,64 @@ namespace SwiftClean
 
             list.Add(new ConsensusRuleDef
             {
+                RuleId = "#IM-WECHAT-APPLET",
+                DomainKey = "IM",
+                Title = "微信 3.9/4.0 小程序历史运行包、朋友圈流缓存与新版 QQNT 内核缓存",
+                ShortTitle = "微信小程序包 · 朋友圈与 QQNT 纯缓存",
+                ShortTag = "不伤聊天 · 秒清",
+                SafetyPromise = "100% 保护微信/QQ 聊天记录、登录态与接收文档，仅清理已关闭的小程序历史包 (.wxapkg)、朋友圈流缓冲与 QQNT 网页缓存",
+                Category = "国内社交纯缓存专项",
+                VerifiedSources = "微信 3.9/4.0 xwechat + Electron QQNT 缓存架构正向白名单",
+                Channel = ReclaimChannel.DirectShred,
+                ChannelBadge = "共识秒清",
+                ProofTemplate = "仅扫描 Applet 小程序包、Sns\\Cache 朋友圈缓冲与 QQNT Chromium 纯缓存，L0 死锁 Msg/File",
+                FuseTitle = "聊天库与办公文件 L0 硬隔离 + 近 24h 热包免碰",
+                FuseDetail = "下次点开对应小程序时毫秒级自动拉取新版，不丢任何小程序账号与聊天内容。",
+                RelativeProbePaths = new string[]
+                {
+                    "AppData\\Roaming\\Tencent\\WeChat\\radium\\Applet\\packages",
+                    "AppData\\Roaming\\Tencent\\xwechat\\radium\\Applet\\packages",
+                    "AppData\\Roaming\\Tencent\\xwechat\\net\\cache",
+                    "AppData\\Roaming\\QQ\\Cache\\Cache_Data",
+                    "AppData\\Roaming\\QQ\\Code Cache\\js",
+                    "AppData\\Roaming\\QQ\\Code Cache\\wasm",
+                    "AppData\\Roaming\\QQ\\GPUCache",
+                    "AppData\\Roaming\\QQ\\DawnCache"
+                },
+                ChromiumPartitionHostRelPaths = new string[]
+                {
+                    "AppData\\Roaming\\QQ\\Partitions",
+                    "AppData\\Roaming\\Tencent\\xwechat\\radium\\web\\profiles"
+                },
+                LiveMinFileAgeDays = 1
+            });
+
+            list.Add(new ConsensusRuleDef
+            {
+                RuleId = "#IM-HARDLINK-DEDUP",
+                DomainKey = "IM",
+                Title = "微信 / 企微 / QQ 多群转发重复视频与归档包无损合并（0 文件删除）",
+                ShortTitle = "社交多群重复视频与大附件无损合并",
+                ShortTag = "不删文件 · 群聊照开",
+                SafetyPromise = "采用 NTFS 原生硬链接技术合并多群转发的完全相同视频/图片/压缩包：不删任何文件，每个群聊双击照常打开，物理空间只占 1 份",
+                Category = "零删除无损瘦身",
+                VerifiedSources = "NTFS CreateHardLinkW + MFT FileIndex 幂等去重 + 逐字节全量对账",
+                Channel = ReclaimChannel.HardLinkDedup,
+                ChannelBadge = "不删文件·合并",
+                ProofTemplate = "同卷 MFT FileIndex 防重检 + FileShare.None 独占核验 + 逐字节 100% 全量比对后原子硬链",
+                FuseTitle = "0 裂图 0 失效 · 办公可编辑文档免碰",
+                FuseDetail = "仅合并不可变视频/图片/安装包副本，绝不硬链可编辑的 Word/Excel/数据库文件。",
+                RelativeProbePaths = new string[]
+                {
+                    "Documents\\WeChat Files",
+                    "Documents\\xwechat_files",
+                    "Documents\\WXWork",
+                    "Documents\\Tencent Files"
+                }
+            });
+
+            list.Add(new ConsensusRuleDef
+            {
                 RuleId = "#IM-WECHAT-THUMB",
                 DomainKey = "IM",
                 Title = "微信 / 企业微信 / QQNT 聊天预览缩略图缓存 (FileStorage\\Cache)",
@@ -1212,26 +1381,105 @@ namespace SwiftClean
                 }
             });
 
+            // ==================== 6.6 P1-1 国民高频网盘、音乐流与剪映创作渲染纯缓存 ====================
+            list.Add(new ConsensusRuleDef
+            {
+                RuleId = "#MEDIA-CLOUD-STREAM",
+                DomainKey = "IM",
+                Title = "国民网盘缩略图与音视频创作渲染缓存 (百度/阿里/夸克网盘 · 网易云/QQ音乐 · 剪映)",
+                ShortTitle = "网盘缩略图 · 音乐试听与剪映渲染缓存",
+                ShortTag = "草稿与原曲无损 · 放心清",
+                SafetyPromise = "L0 物理硬锁剪映工程草稿 (Projects/com.lveditor.draft)、网盘同步区与本地已下载歌曲，仅清理缩略图、试听流与渲染代理缓冲",
+                Category = "国民高频应用专项",
+                VerifiedSources = "百度/阿里/夸克网盘 + 网易云/QQ音乐 + 剪映专业版纯缓存路径白名单",
+                Channel = ReclaimChannel.DirectShred,
+                ChannelBadge = "放心直清",
+                ProofTemplate = "L0 硬锁 draft_content.json 与本地音乐库，仅回收 >=3 天纯预览/试听/渲染代理块",
+                FuseTitle = "剪辑草稿与网盘文件 0 触碰",
+                FuseDetail = "打开剪映工程时如有需要会自动重新生成渲染预览帧，原素材与时间轴毫发无损。",
+                MinFileAgeDays = 3,
+                RelativeProbePaths = new string[]
+                {
+                    "AppData\\Roaming\\baidu\\BaiduNetdisk\\thumbnails",
+                    "AppData\\Roaming\\baidu\\BaiduNetdisk\\Temp",
+                    "AppData\\Local\\BaiduNetdisk\\cache",
+                    "AppData\\Roaming\\aliyundrive\\Cache\\Cache_Data",
+                    "AppData\\Roaming\\aliyundrive\\Code Cache",
+                    "AppData\\Roaming\\aliyundrive\\GPUCache",
+                    "AppData\\Roaming\\aDrive\\Cache\\Cache_Data",
+                    "AppData\\Roaming\\aDrive\\Code Cache",
+                    "AppData\\Roaming\\aDrive\\logs",
+                    "AppData\\Roaming\\QuarkCloudDrive\\Cache\\Cache_Data",
+                    "AppData\\Roaming\\QuarkCloudDrive\\Code Cache",
+                    "AppData\\Roaming\\QuarkCloudDrive\\GPUCache",
+                    "AppData\\Local\\QuarkCloudDrive\\cache",
+                    "AppData\\Local\\Netease\\CloudMusic\\Cache\\Cache",
+                    "AppData\\Local\\Netease\\CloudMusic\\Cache\\Lyric",
+                    "AppData\\Local\\Netease\\CloudMusic\\webdata\\Cache",
+                    "AppData\\Local\\Tencent\\QQMusic\\QQMusicCache",
+                    "AppData\\Roaming\\Tencent\\QQMusic\\Cache",
+                    "AppData\\Local\\JianyingPro\\User Data\\Cache\\effect",
+                    "AppData\\Local\\JianyingPro\\User Data\\Cache\\music",
+                    "AppData\\Local\\JianyingPro\\User Data\\Cache\\RenderCache",
+                    "AppData\\Local\\JianyingPro\\User Data\\ShaderCache",
+                    "AppData\\Local\\CapCut\\User Data\\Cache\\RenderCache"
+                }
+            });
+
+            list.Add(new ConsensusRuleDef
+            {
+                RuleId = "#GAME-PLATFORM-FRAG",
+                DomainKey = "SYS",
+                Title = "游戏平台商店网页缓存与超 14 天中断下载死残片 (Steam / Epic)",
+                ShortTitle = "Steam / Epic 过期下载残片与商店缓存",
+                ShortTag = "游戏与存档无损 · 放心清",
+                SafetyPromise = "不触碰已安装游戏本体与本地存档，且 Steam 运行时自动跳过下载池，仅回收商店网页缓存及中断超 14 天的废弃下载临时块",
+                Category = "游戏与数字发行平台",
+                VerifiedSources = "Steam / Epic Games Launcher 官方缓存与陈旧 downloading 残片白名单",
+                Channel = ReclaimChannel.DirectShred,
+                ChannelBadge = "放心直清",
+                ProofTemplate = "进程活跃检测避让正在下载的任务，仅清理 >=14 天无人续传的死残片与内嵌浏览器缓存",
+                FuseTitle = "游戏本体与云存档 100% 安全",
+                FuseDetail = "绝不扫描 steamapps\\common 游戏目录与 userdata 存档目录。",
+                MinFileAgeDays = 14,
+                RelativeProbePaths = new string[]
+                {
+                    "AppData\\Local\\Steam\\htmlcache\\Cache\\Cache_Data",
+                    "AppData\\Local\\Steam\\htmlcache\\Code Cache",
+                    "AppData\\Local\\EpicGamesLauncher\\Saved\\webcache_4430\\Cache\\Cache_Data",
+                    "AppData\\Local\\EpicGamesLauncher\\Saved\\Logs",
+                    "Program Files (x86)\\Steam\\appcache\\httpcache",
+                    "Program Files (x86)\\Steam\\steamapps\\downloading"
+                },
+                SystemProbePaths = new string[]
+                {
+                    "C:\\Program Files (x86)\\Steam\\appcache\\httpcache",
+                    "C:\\Program Files (x86)\\Steam\\steamapps\\downloading"
+                }
+            });
+
             // ==================== 7. 零删除内核透明压实 (WOF) ====================
             list.Add(new ConsensusRuleDef
             {
                 RuleId = "#WOF-STATIC-TOOLS",
                 DomainKey = "WOF",
-                Title = "常用软件无损瘦身（不删任何文件，软件照常秒开）",
-                ShortTitle = "常用软件无损瘦身（不删文件）",
-                ShortTag = "不删文件 · 无损省空间",
-                SafetyPromise = "采用 Windows 官方内置透明瘦身技术，不删除任何文件，软件照常双击秒开",
+                Title = "C 盘大型桌面软件与开发工具无损瘦身（Program Files & Local\\Programs · 0 文件删除）",
+                ShortTitle = "大型桌面软件原地无损瘦身（不删文件）",
+                ShortTag = "不删文件 · 省约35%",
+                SafetyPromise = "采用 Windows 10/11 官方内置 WOF XPRESS8K 透明压缩技术，覆盖 Office / Adobe / VS / JetBrains 等大型静态软件，0 文件删除，双击照常秒开",
                 Category = "零删除无损瘦身",
-                VerifiedSources = "IridiumIO/CompactGUI 同源系统内置接口",
+                VerifiedSources = "IridiumIO/CompactGUI 同源系统内置 WOF 接口 + 香农熵高熵跳过",
                 Channel = ReclaimChannel.WofCompress,
                 ChannelBadge = "不删文件·瘦身",
-                ProofTemplate = "系统底层透明压缩静态程序库，0 文件删除，随时可无感正常使用",
-                FuseTitle = "不删一兵一卒 · 软件照常运行",
-                FuseDetail = "为安装在 C 盘的软件程序无损腾出约 38% 空间，完全不需要重装软件。",
+                ProofTemplate = "自动跳过高熵音视频/压缩包与已压缩文件，硬排除系统安全/杀软目录，0 文件删除",
+                FuseTitle = "不删一兵一卒 · 免重装原地腾空间",
+                FuseDetail = "专为无法搬家的 C:\\Program Files 大型软件设计，硬件级实时解压无感运行。",
                 RelativeProbePaths = new string[]
                 {
                     "Toolchains\\StaticSdkBin",
-                    "AppData\\Local\\Programs"
+                    "AppData\\Local\\Programs",
+                    "Program Files",
+                    "Program Files (x86)"
                 }
             });
 

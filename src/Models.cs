@@ -23,7 +23,8 @@ namespace SwiftClean
         DirectShred = 0,
         CrossDriveVault = 1,
         WofCompress = 2,
-        HardLocked = 3
+        HardLocked = 3,
+        HardLinkDedup = 4
     }
 
     public enum ExecutionScope
@@ -89,6 +90,9 @@ namespace SwiftClean
         public bool IsCheckedForVault { get; set; }
         public bool IsMoved { get; set; }
         public bool IsSystemGiant { get; set; }
+        public string MasterOriginalPath { get; set; }
+        public bool CanHardlinkMerge { get; set; }
+        public bool IsHardlinkMerged { get; set; }
     }
 
     /// <summary>
@@ -198,6 +202,10 @@ namespace SwiftClean
         public bool IsDriverCleanupRule { get; set; }
         public bool IsWinSxSCleanupRule { get; set; }
         public bool IsWindowsOldRule { get; set; }
+        public bool IsVssShadowCleanupRule { get; set; }
+        public List<string> RemovableShadowCopyIds { get; set; }
+        public int KeptLatestShadowCount { get; set; }
+        public bool IsSearchIndexCompactRule { get; set; }
         public bool IsKnownFolderRedirectRule { get; set; }
         public string KnownFolderKey { get; set; }
         public bool IsAlreadyRedirected { get; set; }
@@ -218,6 +226,7 @@ namespace SwiftClean
             WslDistroName = "";
             HibernationState = "";
             RemovableDriverInfs = new List<string>();
+            RemovableShadowCopyIds = new List<string>();
             SqliteVacuumTargets = new List<string>();
         }
     }
@@ -339,6 +348,7 @@ namespace SwiftClean
         public List<string> EligibleFiles { get; set; }
         public List<CandidateFileEntry> TopFiles { get; set; }
         public HashSet<string> ExcludedFilePaths { get; set; }
+        public Dictionary<string, string> HardLinkMasterByDuplicate { get; set; }
 
         public ScanCandidate()
         {
@@ -348,6 +358,7 @@ namespace SwiftClean
             EligibleFiles = new List<string>();
             TopFiles = new List<CandidateFileEntry>();
             ExcludedFilePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HardLinkMasterByDuplicate = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             Score = new ScoreBreakdown();
             HandleSummary = "0 活跃句柄";
             ExecutedBadge = "";
@@ -469,6 +480,7 @@ namespace SwiftClean
         public long ShreddedBytes { get; set; }
         public long VaultedBytes { get; set; }
         public long WofSavedBytes { get; set; }
+        public long HardlinkDedupBytes { get; set; }
         public int ProcessedFiles { get; set; }
         public int SkippedBusyFiles { get; set; }
         public string VaultManifestPath { get; set; }

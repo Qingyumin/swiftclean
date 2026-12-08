@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Security;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -491,6 +493,10 @@ namespace SwiftClean
                         {
                             ScanWeChatThumbnails(baseUserRoot, rule, isSandbox, ref localSeq, localFound);
                         }
+                        else if (rule.RuleId == "#IM-HARDLINK-DEDUP")
+                        {
+                            ScanImHardLinkDuplicates(baseUserRoot, rule, isSandbox, ref localSeq, localFound);
+                        }
                         else if (!string.IsNullOrEmpty(rule.StaleSubdirParentRelPath))
                         {
                             int deadWsRuleHits = 0;
@@ -554,11 +560,120 @@ namespace SwiftClean
         }
 
         private const string VAULT_WAL_FILENAME = "manifest.wal.tsv";
+        private const string VAULT_SUMMARY_META_FILENAME = "summary.meta.tsv";
 
         public static string GenerateCollisionFreeBatchId(string prefix)
         {
             string shortRand = Guid.NewGuid().ToString("N").Substring(0, 4);
             return (prefix ?? "") + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + shortRand;
+        }
+
+        private static bool IsSameDriveVolume(string pathA, string pathB)
+        {
+            if (string.IsNullOrEmpty(pathA) || string.IsNullOrEmpty(pathB)) return false;
+            if (pathA.Length >= 2 && pathA[1] == ':' && pathB.Length >= 2 && pathB[1] == ':')
+            {
+                return char.ToUpperInvariant(pathA[0]) == char.ToUpperInvariant(pathB[0]);
+            }
+            try
+            {
+                string rA = Path.GetPathRoot(Path.GetFullPath(pathA));
+                string rB = Path.GetPathRoot(Path.GetFullPath(pathB));
+                return string.Equals(rA, rB, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string FormatVaultWalLine(VaultFileRecord rec)
+        {
+            string safeOrig = (rec.OriginalPath ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
+            string safeStored = (rec.VaultStoredPath ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
+            return string.Format("{0}\t{1}\t{2}\t{3}\t{4}\r\n",
+                safeOrig,
+                safeStored,
+                rec.Bytes,
+                rec.LastWriteTicksUtc,
+                rec.Sha256 ?? "");
+        }
+
+        /// <summary>
+        /// v8.7.2 批式常驻句柄预写日志器 (BufferedVaultWalWriter)：
+        /// - 整个清理批次复用单一 FileStream，彻底消除“每清理一个 4KB 小缓存文件就开关一次句柄 + FlushFileBuffers 硬件屏障”造成的几十秒磁盘卡顿；
+        /// - 每条记录在物理搬移源文件前立即写入内核页缓存 (Flush(false))，进程强退零丢失；每满 64 条及每项规则完成时执行一次硬件落盘 (Flush(true))。
+        /// </summary>
+        private sealed class BufferedVaultWalWriter : IDisposable
+        {
+            private readonly object _sync = new object();
+            private readonly string _batchVaultDir;
+            private FileStream _fs;
+            private int _unflushedHardwareCount;
+
+            public BufferedVaultWalWriter(string batchVaultDir)
+            {
+                _batchVaultDir = batchVaultDir;
+            }
+
+            public void WriteAhead(VaultFileRecord rec)
+            {
+                if (rec == null || string.IsNullOrEmpty(_batchVaultDir)) return;
+                string line = FormatVaultWalLine(rec);
+                byte[] bytes = Encoding.UTF8.GetBytes(line);
+                lock (_sync)
+                {
+                    try
+                    {
+                        if (_fs == null)
+                        {
+                            Directory.CreateDirectory(_batchVaultDir);
+                            string walPath = Path.Combine(_batchVaultDir, VAULT_WAL_FILENAME);
+                            _fs = new FileStream(walPath, FileMode.Append, FileAccess.Write, FileShare.Read, 65536);
+                        }
+                        _fs.Write(bytes, 0, bytes.Length);
+                        _fs.Flush(false); // 推入 Windows 内核文件缓存，确保物理搬移前已在 OS 层持久化
+                        _unflushedHardwareCount++;
+                        if (_unflushedHardwareCount >= 64)
+                        {
+                            _fs.Flush(true);
+                            _unflushedHardwareCount = 0;
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            public void CheckpointHardware()
+            {
+                lock (_sync)
+                {
+                    if (_fs != null && _unflushedHardwareCount > 0)
+                    {
+                        try { _fs.Flush(true); } catch { }
+                        _unflushedHardwareCount = 0;
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                lock (_sync)
+                {
+                    if (_fs != null)
+                    {
+                        try
+                        {
+                            if (_unflushedHardwareCount > 0)
+                                _fs.Flush(true);
+                        }
+                        catch { }
+                        try { _fs.Dispose(); } catch { }
+                        _fs = null;
+                        _unflushedHardwareCount = 0;
+                    }
+                }
+            }
         }
 
         private static void AppendVaultWalEntry(string batchVaultDir, VaultFileRecord rec)
@@ -568,14 +683,7 @@ namespace SwiftClean
             {
                 Directory.CreateDirectory(batchVaultDir);
                 string walPath = Path.Combine(batchVaultDir, VAULT_WAL_FILENAME);
-                string safeOrig = (rec.OriginalPath ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
-                string safeStored = (rec.VaultStoredPath ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
-                string line = string.Format("{0}\t{1}\t{2}\t{3}\t{4}\r\n",
-                    safeOrig,
-                    safeStored,
-                    rec.Bytes,
-                    rec.LastWriteTicksUtc,
-                    rec.Sha256 ?? "");
+                string line = FormatVaultWalLine(rec);
                 using (FileStream fs = new FileStream(walPath, FileMode.Append, FileAccess.Write, FileShare.Read))
                 {
                     byte[] bytes = Encoding.UTF8.GetBytes(line);
@@ -584,6 +692,96 @@ namespace SwiftClean
                 }
             }
             catch { }
+        }
+
+        private static string BuildVaultSampleNamesSummary(IList<VaultFileRecord> files)
+        {
+            if (files == null || files.Count == 0) return "0 个文件";
+            List<string> sampleNames = new List<string>(3);
+            int limit = Math.Min(3, files.Count);
+            for (int k = 0; k < limit; k++)
+            {
+                string fn = Path.GetFileName(files[k].OriginalPath ?? "");
+                if (!string.IsNullOrEmpty(fn)) sampleNames.Add(fn);
+            }
+            return sampleNames.Count > 0
+                ? (string.Join("、", sampleNames.ToArray()) + (files.Count > 3 ? string.Format(" 等 {0} 个文件", files.Count) : ""))
+                : (files.Count + " 个文件");
+        }
+
+        private static void WriteVaultSummaryMeta(string batchVaultDir, string manifestPath, VaultBatchManifest manifest)
+        {
+            if (string.IsNullOrEmpty(batchVaultDir) || string.IsNullOrEmpty(manifestPath) || manifest == null || manifest.Files == null)
+                return;
+            try
+            {
+                uint attrs;
+                long len, mfTicks, phys;
+                if (!Win32Native.TryInspectCleanTarget(manifestPath, out attrs, out len, out mfTicks, out phys))
+                    mfTicks = File.GetLastWriteTimeUtc(manifestPath).Ticks;
+
+                string sample = BuildVaultSampleNamesSummary(manifest.Files).Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
+                string metaLine = string.Format("{0}\t{1}\t{2}\t{3}\t{4}\t{5}\t{6}",
+                    mfTicks,
+                    (manifest.BatchId ?? "").Replace('\t', ' '),
+                    (manifest.CreatedAtIso ?? "").Replace('\t', ' '),
+                    (manifest.SnoozeUntilIso ?? "").Replace('\t', ' '),
+                    manifest.Files.Count,
+                    manifest.TotalMovedBytes,
+                    sample);
+                File.WriteAllText(Path.Combine(batchVaultDir, VAULT_SUMMARY_META_FILENAME), metaLine, Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private static bool TryReadVaultSummaryMeta(
+            string batchVaultDir,
+            long currentManifestTicksUtc,
+            out string batchId,
+            out string createdAtIso,
+            out string snoozeUntilIso,
+            out int fileCount,
+            out long totalBytes,
+            out string sampleNamesSummary)
+        {
+            batchId = "";
+            createdAtIso = "";
+            snoozeUntilIso = "";
+            fileCount = 0;
+            totalBytes = 0;
+            sampleNamesSummary = "";
+            if (string.IsNullOrEmpty(batchVaultDir) || currentManifestTicksUtc <= 0)
+                return false;
+
+            string metaPath = Path.Combine(batchVaultDir, VAULT_SUMMARY_META_FILENAME);
+            if (!File.Exists(metaPath))
+                return false;
+
+            try
+            {
+                string raw = File.ReadAllText(metaPath, Encoding.UTF8);
+                if (string.IsNullOrEmpty(raw)) return false;
+                string[] cols = raw.TrimEnd('\r', '\n').Split('\t');
+                if (cols.Length < 7) return false;
+
+                long recordedTicks;
+                if (!long.TryParse(cols[0], out recordedTicks) || recordedTicks != currentManifestTicksUtc)
+                    return false;
+                if (!int.TryParse(cols[4], out fileCount) || fileCount <= 0)
+                    return false;
+                if (!long.TryParse(cols[5], out totalBytes))
+                    return false;
+
+                batchId = cols[1];
+                createdAtIso = cols[2];
+                snoozeUntilIso = cols[3];
+                sampleNamesSummary = cols[6];
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static void FinalizeVaultManifestAtomically(string batchVaultDir, VaultBatchManifest manifest, out string manifestPath)
@@ -600,6 +798,7 @@ namespace SwiftClean
                 File.Delete(manifestPath);
             }
             File.Move(tmpPath, manifestPath);
+            WriteVaultSummaryMeta(batchVaultDir, manifestPath, manifest);
 
             string walPath = Path.Combine(batchVaultDir, VAULT_WAL_FILENAME);
             if (File.Exists(walPath))
@@ -623,6 +822,27 @@ namespace SwiftClean
 
             try
             {
+                // 清理强退/断电瞬间尚未重命名的半截 .part 临时文件（此时 C: 盘原文件 100% 完好未删）
+                string[] subFolders = new string[] { Path.Combine(batchDir, "payload"), Path.Combine(batchDir, "files") };
+                for (int sf = 0; sf < subFolders.Length; sf++)
+                {
+                    if (!Directory.Exists(subFolders[sf])) continue;
+                    try
+                    {
+                        string[] partFiles = Directory.GetFiles(subFolders[sf], "*.part", SearchOption.TopDirectoryOnly);
+                        for (int pf = 0; pf < partFiles.Length; pf++)
+                        {
+                            try
+                            {
+                                File.SetAttributes(partFiles[pf], FileAttributes.Normal);
+                                File.Delete(partFiles[pf]);
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                }
+
                 string[] lines = File.ReadAllLines(walPath, Encoding.UTF8);
                 VaultBatchManifest healed = new VaultBatchManifest();
                 healed.BatchId = Path.GetFileName(batchDir.TrimEnd('\\'));
@@ -866,12 +1086,24 @@ namespace SwiftClean
 
             if (rule.RelativeProbePaths != null)
             {
+                bool steamActiveLive = (!isSandbox && rule.RuleId == "#GAME-PLATFORM-FRAG" && IsAnyProcessRunningByName("steam"));
                 for (int i = 0; i < rule.RelativeProbePaths.Length; i++)
                 {
-                    if (isSandbox && rule.RelativeProbePaths[i] == "AppData\\Local\\Programs") continue;
-                    if (!isSandbox && rule.RelativeProbePaths[i] == "Toolchains\\StaticSdkBin") continue;
+                    string rel = rule.RelativeProbePaths[i];
+                    if (isSandbox && rel == "AppData\\Local\\Programs") continue;
+                    if (!isSandbox && rel == "Toolchains\\StaticSdkBin") continue;
+                    if (steamActiveLive && rel.IndexOf("steamapps\\downloading", StringComparison.OrdinalIgnoreCase) >= 0) continue;
 
-                    string full = Path.Combine(baseRoot, rule.RelativeProbePaths[i]);
+                    if (rule.RuleId == "#WOF-STATIC-TOOLS" &&
+                        (string.Equals(rel, "Program Files", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(rel, "Program Files (x86)", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        string pfRoot = isSandbox ? Path.Combine(baseRoot, rel) : ("C:\\" + rel);
+                        AppendSafeProgramFilesWofSuites(pfRoot, seen, result);
+                        continue;
+                    }
+
+                    string full = Path.Combine(baseRoot, rel);
                     if (Directory.Exists(full) && seen.Add(full))
                         result.Add(full);
                 }
@@ -923,9 +1155,11 @@ namespace SwiftClean
 
             if (!isSandbox && rule.SystemProbePaths != null)
             {
+                bool steamActiveLive = (rule.RuleId == "#GAME-PLATFORM-FRAG" && IsAnyProcessRunningByName("steam"));
                 for (int i = 0; i < rule.SystemProbePaths.Length; i++)
                 {
                     string sysDir = rule.SystemProbePaths[i];
+                    if (steamActiveLive && sysDir.IndexOf("steamapps\\downloading", StringComparison.OrdinalIgnoreCase) >= 0) continue;
                     if (Directory.Exists(sysDir) && seen.Add(sysDir))
                         result.Add(sysDir);
                 }
@@ -1065,7 +1299,134 @@ namespace SwiftClean
                 }
             }
 
+            // P0-1: 动态发现微信 3.9/4.0 自定义存储根目录下的小程序包 (Applet)、朋友圈流缓存 (Sns\Cache) 与收藏临时缓冲
+            if (rule.RuleId == "#IM-WECHAT-APPLET")
+            {
+                List<string> imRoots = Win32Native.DiscoverTencentImRoots(baseRoot, isSandbox);
+                for (int r = 0; r < imRoots.Count; r++)
+                {
+                    string root = imRoots[r];
+                    string appletDir = Path.Combine(root, "Applet");
+                    if (Directory.Exists(appletDir) && seen.Add(appletDir))
+                        result.Add(appletDir);
+
+                    string[] accts = null;
+                    try { accts = Directory.GetDirectories(root); }
+                    catch { }
+                    if (accts == null) continue;
+
+                    for (int a = 0; a < accts.Length; a++)
+                    {
+                        string snsCache = Path.Combine(accts[a], "FileStorage\\Sns\\Cache");
+                        string favTemp = Path.Combine(accts[a], "FileStorage\\Fav\\Temp");
+                        string xwCache = Path.Combine(accts[a], "cache");
+                        string qqEmojiThumb = Path.Combine(accts[a], "nt_qq\\nt_data\\Emoji\\emoji-recv\\thumb");
+                        if (Directory.Exists(snsCache) && seen.Add(snsCache)) result.Add(snsCache);
+                        if (Directory.Exists(favTemp) && seen.Add(favTemp)) result.Add(favTemp);
+                        if (Directory.Exists(xwCache) && seen.Add(xwCache)) result.Add(xwCache);
+                        if (Directory.Exists(qqEmojiThumb) && seen.Add(qqEmojiThumb)) result.Add(qqEmojiThumb);
+                    }
+                }
+            }
+
             return result;
+        }
+
+        private static readonly string[] SAFE_PROGRAM_FILES_WOF_PREFIXES = new string[]
+        {
+            "Microsoft Office",
+            "Microsoft Visual Studio",
+            "Adobe",
+            "JetBrains",
+            "Unity",
+            "Blender Foundation",
+            "nodejs",
+            "Git",
+            "Go",
+            "LLVM",
+            "Java",
+            "Eclipse Adoptium",
+            "WPS Office",
+            "Kingsoft",
+            "Foxit Software",
+            "Autodesk",
+            "MATLAB",
+            "RStudio",
+            "Docker",
+            "Postman",
+            "Sublime Text",
+            "Notepad++",
+            "OBS Studio",
+            "VideoLAN",
+            "CMake",
+            "Graphviz",
+            "Pandoc",
+            "Python",
+            "StaticSuite"
+        };
+
+        private static readonly string[] FORBIDDEN_PROGRAM_FILES_WOF_KEYWORDS = new string[]
+        {
+            "windows defender",
+            "windows security",
+            "windows nt",
+            "windows mail",
+            "modifiablewindowsapps",
+            "common files",
+            "internet explorer",
+            "reference assemblies",
+            "360",
+            "huorong",
+            "sysdiag",
+            "kaspersky",
+            "mcafee",
+            "norton",
+            "bitdefender",
+            "crowdstrike",
+            "avast",
+            "eset",
+            "nvidia",
+            "amd",
+            "intel"
+        };
+
+        public static bool IsSafeProgramFilesSuiteForWof(string folderName)
+        {
+            if (string.IsNullOrEmpty(folderName)) return false;
+            string low = folderName.Trim().ToLowerInvariant();
+            for (int i = 0; i < FORBIDDEN_PROGRAM_FILES_WOF_KEYWORDS.Length; i++)
+            {
+                if (low.IndexOf(FORBIDDEN_PROGRAM_FILES_WOF_KEYWORDS[i], StringComparison.Ordinal) >= 0)
+                    return false;
+            }
+            for (int i = 0; i < SAFE_PROGRAM_FILES_WOF_PREFIXES.Length; i++)
+            {
+                if (folderName.StartsWith(SAFE_PROGRAM_FILES_WOF_PREFIXES[i], StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        private static void AppendSafeProgramFilesWofSuites(string pfRoot, HashSet<string> seen, List<string> result)
+        {
+            if (string.IsNullOrEmpty(pfRoot) || !Directory.Exists(pfRoot))
+                return;
+            string[] subDirs = null;
+            try { subDirs = Directory.GetDirectories(pfRoot); }
+            catch { return; }
+            if (subDirs == null) return;
+
+            for (int i = 0; i < subDirs.Length; i++)
+            {
+                string leaf = Path.GetFileName(subDirs[i]);
+                if (!IsSafeProgramFilesSuiteForWof(leaf))
+                    continue;
+                uint attrs = Win32Native.GetRawAttributes(subDirs[i]);
+                if (attrs == Win32Native.INVALID_FILE_ATTRIBUTES || Win32Native.IsReparsePoint(attrs))
+                    continue;
+                if (seen.Add(subDirs[i]))
+                    result.Add(subDirs[i]);
+            }
         }
 
         private static readonly string[] CHROMIUM_PARTITION_PURE_CACHE_RELPATHS = new string[]
@@ -1171,14 +1532,15 @@ namespace SwiftClean
             out int verifiedPartitions)
         {
             List<string> existingDirs = ExpandRuleDirectories(baseRoot, rule, isSandbox, out verifiedPartitions);
+            List<string> existingSingleFiles = ExpandRuleSingleProbeFiles(baseRoot, rule, isSandbox);
             bool isAiChatSessionsRule = (rule.RuleId == "#IDE-AI-CHATSESSIONS");
-            if (existingDirs.Count == 0 && !isAiChatSessionsRule) return;
+            if (existingDirs.Count == 0 && existingSingleFiles.Count == 0 && !isAiChatSessionsRule) return;
 
             WalkStats stats = new WalkStats();
             stats.IsWofScan = (rule.Channel == ReclaimChannel.WofCompress);
             stats.IsLiveDrive = !isSandbox;
 
-            int maxFiles = (rule.Channel == ReclaimChannel.WofCompress && !isSandbox) ? 4500 : 75000;
+            int maxFiles = (rule.Channel == ReclaimChannel.WofCompress && !isSandbox) ? 9000 : 75000;
             int maxDepth = (rule.RuleId == "#INST-DOWNLOADS-STALE") ? 2 : 6;
             int effectiveMinAgeDays = isSandbox
                 ? Math.Max(rule.MinFileAgeDays, 0)
@@ -1187,7 +1549,12 @@ namespace SwiftClean
             string[] exts = rule.AllowedExtensions;
             if (rule.Channel == ReclaimChannel.WofCompress && !isSandbox && exts == null)
             {
-                exts = new string[] { ".exe", ".dll", ".pak", ".bin", ".node", ".asar", ".dat" };
+                exts = new string[] { ".exe", ".dll", ".pak", ".bin", ".node", ".asar", ".dat", ".tlb", ".ocx", ".lib", ".pdb", ".wasm", ".json", ".js", ".css", ".svg", ".xml" };
+            }
+
+            for (int i = 0; i < existingSingleFiles.Count; i++)
+            {
+                AcceptSingleProbeFileIntoStats(existingSingleFiles[i], stats, effectiveMinAgeDays);
             }
 
             for (int i = 0; i < existingDirs.Count; i++)
@@ -1240,7 +1607,9 @@ namespace SwiftClean
 
             string repPath = existingDirs.Count > 0
                 ? existingDirs[0]
-                : Path.Combine(baseRoot, rule.ChildSubfolderParentRelPath ?? "AppData\\Roaming\\Code\\User\\workspaceStorage");
+                : (existingSingleFiles.Count > 0
+                    ? existingSingleFiles[0]
+                    : Path.Combine(baseRoot, rule.ChildSubfolderParentRelPath ?? "AppData\\Roaming\\Code\\User\\workspaceStorage"));
             if (!string.IsNullOrEmpty(rule.ChildSubfolderParentRelPath))
                 repPath = Path.Combine(baseRoot, rule.ChildSubfolderParentRelPath);
 
@@ -1259,12 +1628,90 @@ namespace SwiftClean
                     ? (long)(stats.PhysicalBytes * 0.45)
                     : stats.EstimatedWofSaveBytes;
             }
-            else if (verifiedPartitions > 0 && (rule.RuleId == "#IM-WEB-LOGS" || rule.RuleId == "#DEV-VSCODE-CACHE"))
+            else if (verifiedPartitions > 0 && (rule.RuleId == "#IM-WEB-LOGS" || rule.RuleId == "#IM-WECHAT-APPLET" || rule.RuleId == "#DEV-VSCODE-CACHE"))
             {
                 cand.ShortNote = string.Format("命中 {0} 个内嵌 Chromium 分区纯缓存 · 登录态硬锁", verifiedPartitions);
             }
 
             output.Add(cand);
+        }
+
+        private static List<string> ExpandRuleSingleProbeFiles(string baseRoot, ConsensusRuleDef rule, bool isSandbox)
+        {
+            List<string> files = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (rule.RelativeProbeFiles != null)
+            {
+                for (int i = 0; i < rule.RelativeProbeFiles.Length; i++)
+                {
+                    string fp = Path.Combine(baseRoot, rule.RelativeProbeFiles[i]);
+                    if (File.Exists(fp) && seen.Add(fp))
+                        files.Add(fp);
+                }
+            }
+
+            if (!isSandbox && rule.SystemProbeFiles != null)
+            {
+                for (int i = 0; i < rule.SystemProbeFiles.Length; i++)
+                {
+                    string sysFp = rule.SystemProbeFiles[i];
+                    if (File.Exists(sysFp) && seen.Add(sysFp))
+                        files.Add(sysFp);
+                }
+            }
+
+            return files;
+        }
+
+        private static void AcceptSingleProbeFileIntoStats(string fullPath, WalkStats stats, int minFileAgeDays)
+        {
+            string l0Reason;
+            if (SafetyAndRules.IsL0ForbiddenPath(fullPath, out l0Reason))
+                return;
+
+            uint attrs;
+            long logicalBytes, ticksUtc, clusterBytes;
+            if (!Win32Native.TryInspectCleanTarget(fullPath, out attrs, out logicalBytes, out ticksUtc, out clusterBytes))
+                return;
+            if ((attrs & Win32Native.FILE_ATTRIBUTE_DIRECTORY) != 0)
+                return;
+            if (Win32Native.IsReparsePoint(attrs))
+            {
+                stats.SkippedReparsePoints++;
+                return;
+            }
+            if (Win32Native.IsCloudPlaceholder(attrs))
+            {
+                stats.SkippedCloudPlaceholders++;
+                return;
+            }
+
+            int extraDays;
+            if (IsProtectedTransientFileOrDir(fullPath, false, stats.IsLiveDrive, logicalBytes, out extraDays))
+                return;
+
+            int effectiveAge = Math.Max(minFileAgeDays, extraDays);
+            DateTime writeUtc = ticksUtc > 0L ? new DateTime(ticksUtc, DateTimeKind.Utc) : DateTime.UtcNow;
+            double ageDays = Math.Max(0.0, (DateTime.UtcNow - writeUtc).TotalDays);
+            if (effectiveAge > 0 && ageDays < (double)effectiveAge)
+                return;
+            if (clusterBytes <= 0L)
+                return;
+
+            stats.LogicalBytes += logicalBytes;
+            stats.PhysicalBytes += clusterBytes;
+            stats.WeightedAgeByteDays += ((double)clusterBytes * ageDays);
+            if (writeUtc > stats.LatestWriteUtc)
+                stats.LatestWriteUtc = writeUtc;
+            stats.EligibleFiles.Add(fullPath);
+
+            CandidateFileEntry entry = new CandidateFileEntry();
+            entry.FullPath = fullPath;
+            entry.FileName = Path.GetFileName(fullPath);
+            entry.Bytes = clusterBytes;
+            entry.AgeDays = (int)Math.Floor(ageDays);
+            stats.LargestSamples.Add(entry);
         }
 
         private static DateTime GetNewestWriteTimeInSubtree(string dirPath, int maxDepth)
@@ -1452,14 +1899,11 @@ namespace SwiftClean
             ref int seq,
             List<ScanCandidate> output)
         {
-            List<string> roots = new List<string>();
-            string wx1 = Path.Combine(baseRoot, "Documents\\WeChat Files");
-            string wx2 = Path.Combine(baseRoot, "Documents\\WXWork");
-            if (Directory.Exists(wx1)) roots.Add(wx1);
-            if (!isSandbox && Directory.Exists(wx2)) roots.Add(wx2);
+            List<string> roots = Win32Native.DiscoverTencentImRoots(baseRoot, isSandbox);
             if (roots.Count == 0) return;
 
             WalkStats stats = new WalkStats();
+            stats.IsLiveDrive = !isSandbox;
             string hitPath = roots[0];
 
             for (int r = 0; r < roots.Count; r++)
@@ -1486,6 +1930,11 @@ namespace SwiftClean
                     {
                         WalkDirectorySafe(wxwCache, stats, 0, 4, 4000, 0, null);
                     }
+
+                    // 补充微信 4.0 (msg\attach\*\*\Thumb) 与 QQNT (nt_qq\nt_data\Pic|Video\*\Thumb) 纯预览缩略图
+                    WalkNestedThumbLeafFolders(Path.Combine(accounts[i], "msg\\attach"), stats, 0, 3);
+                    WalkNestedThumbLeafFolders(Path.Combine(accounts[i], "nt_qq\\nt_data\\Pic"), stats, 0, 3);
+                    WalkNestedThumbLeafFolders(Path.Combine(accounts[i], "nt_qq\\nt_data\\Video"), stats, 0, 3);
                 }
             }
 
@@ -1500,6 +1949,377 @@ namespace SwiftClean
                 stats,
                 false);
             output.Add(cand);
+        }
+
+        private static void WalkNestedThumbLeafFolders(string currentDir, WalkStats stats, int depth, int maxDepth)
+        {
+            if (string.IsNullOrEmpty(currentDir) || !Directory.Exists(currentDir) || depth > maxDepth)
+                return;
+            string leaf = Path.GetFileName(currentDir) ?? "";
+            if (string.Equals(leaf, "Thumb", StringComparison.OrdinalIgnoreCase))
+            {
+                WalkDirectorySafe(currentDir, stats, 0, 3, 4000, 0, null);
+                return;
+            }
+            string[] subs;
+            try { subs = Directory.GetDirectories(currentDir); }
+            catch { return; }
+            for (int i = 0; i < subs.Length && i < 64; i++)
+            {
+                WalkNestedThumbLeafFolders(subs[i], stats, depth + 1, maxDepth);
+            }
+        }
+
+        private sealed class ImDedupEntry
+        {
+            public string FullPath;
+            public string NtfsFileKey;
+            public string VolumeKey;
+            public uint LinkCount;
+            public long LogicalBytes;
+            public long ClusterBytes;
+            public DateTime WriteUtc;
+        }
+
+        private static readonly HashSet<string> IMMUTABLE_IM_DEDUP_EXTENSIONS = new HashSet<string>(
+            new string[]
+            {
+                ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v",
+                ".mp3", ".wav", ".flac", ".m4a",
+                ".jpg", ".jpeg", ".png", ".gif", ".webp",
+                ".zip", ".7z", ".rar", ".tar", ".gz", ".apk", ".ipa", ".iso", ".exe", ".msi"
+            },
+            StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// P0-1: 微信 3.9/4.0 · 企微 · QQ 多群转发重复视频/动图/归档包 NTFS 原子硬链接合并扫描器：
+        /// - 仅扫描 180 天内活跃多群转发的不可变媒体/压缩包（与 >=180 天冷媒体胶囊严格分区互不重叠）
+        /// - 读取 MFT VolumeSerialNumber:FileIndex，已共享同一 MFT 记录的硬链接文件 100% 自动跳过不虚报
+        /// - 同卷 + 同逻辑字节 + 首尾 4KB 摘要 + 全量 SHA-256 严格一致才纳入合并候选
+        /// </summary>
+        private static void ScanImHardLinkDuplicates(
+            string baseRoot,
+            ConsensusRuleDef rule,
+            bool isSandbox,
+            ref int seq,
+            List<ScanCandidate> output)
+        {
+            List<string> imRoots = Win32Native.DiscoverTencentImRoots(baseRoot, isSandbox);
+            if (imRoots.Count == 0) return;
+
+            long minBytes = isSandbox ? 24576L : 65536L;
+            double minAgeDays = isSandbox ? 0.0 : 1.0;
+            List<ImDedupEntry> rawEntries = new List<ImDedupEntry>();
+            string primaryHitDir = "";
+
+            string[] dedupSubPaths = new string[]
+            {
+                "FileStorage\\Video",
+                "FileStorage\\CustomEmotion",
+                "msg\\video",
+                "Cache\\Video",
+                "FileRecv",
+                "nt_qq\\nt_data\\Video",
+                "nt_qq\\nt_data\\Pic"
+            };
+
+            for (int r = 0; r < imRoots.Count; r++)
+            {
+                string[] accounts;
+                try { accounts = Directory.GetDirectories(imRoots[r]); }
+                catch { continue; }
+
+                for (int a = 0; a < accounts.Length; a++)
+                {
+                    string acct = accounts[a];
+                    string acctName = Path.GetFileName(acct) ?? "";
+                    if (string.Equals(acctName, "All Users", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(acctName, "Applet", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(acctName, "WMPF", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    for (int s = 0; s < dedupSubPaths.Length; s++)
+                    {
+                        string subDir = Path.Combine(acct, dedupSubPaths[s]);
+                        if (!Directory.Exists(subDir)) continue;
+                        if (string.IsNullOrEmpty(primaryHitDir)) primaryHitDir = subDir;
+                        CollectImDedupEntriesRecursive(subDir, 0, 4, minBytes, minAgeDays, rawEntries, 16000);
+                    }
+                }
+            }
+
+            if (rawEntries.Count < 2) return;
+
+            // Step 1: 按 (VolumeKey + "|" + LogicalBytes) 初筛分桶，且过滤掉单一尺寸孤本
+            Dictionary<string, List<ImDedupEntry>> byVolSize = new Dictionary<string, List<ImDedupEntry>>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < rawEntries.Count; i++)
+            {
+                ImDedupEntry e = rawEntries[i];
+                string bucketKey = e.VolumeKey + "|" + e.LogicalBytes.ToString(CultureInfo.InvariantCulture);
+                List<ImDedupEntry> bucket;
+                if (!byVolSize.TryGetValue(bucketKey, out bucket))
+                {
+                    bucket = new List<ImDedupEntry>();
+                    byVolSize[bucketKey] = bucket;
+                }
+                bucket.Add(e);
+            }
+
+            WalkStats stats = new WalkStats();
+            stats.IsLiveDrive = !isSandbox;
+            Dictionary<string, string> masterMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            int mergedGroups = 0;
+
+            foreach (KeyValuePair<string, List<ImDedupEntry>> kv in byVolSize)
+            {
+                List<ImDedupEntry> sizeGroup = kv.Value;
+                if (sizeGroup.Count < 2) continue;
+
+                // 若同尺寸组内所有路径原本就是同一个 MFT FileIndex（已硬链），直接 0 虚报跳过
+                HashSet<string> distinctInodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < sizeGroup.Count; i++) distinctInodes.Add(sizeGroup[i].NtfsFileKey);
+                if (distinctInodes.Count < 2) continue;
+
+                // Step 2: 首尾 4KB 极速指纹分桶
+                Dictionary<string, List<ImDedupEntry>> byEdgeHash = new Dictionary<string, List<ImDedupEntry>>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < sizeGroup.Count; i++)
+                {
+                    string edgeSig = ComputeFastEdgeSignature(sizeGroup[i].FullPath, sizeGroup[i].LogicalBytes);
+                    if (string.IsNullOrEmpty(edgeSig)) continue;
+                    List<ImDedupEntry> edgeBucket;
+                    if (!byEdgeHash.TryGetValue(edgeSig, out edgeBucket))
+                    {
+                        edgeBucket = new List<ImDedupEntry>();
+                        byEdgeHash[edgeSig] = edgeBucket;
+                    }
+                    edgeBucket.Add(sizeGroup[i]);
+                }
+
+                foreach (KeyValuePair<string, List<ImDedupEntry>> ekv in byEdgeHash)
+                {
+                    List<ImDedupEntry> edgeCandidates = ekv.Value;
+                    if (edgeCandidates.Count < 2) continue;
+
+                    // Step 3: 全量 SHA-256 精确分桶（同一 FileIndex 只算一次哈希，省 I/O）
+                    Dictionary<string, string> inodeShaCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    Dictionary<string, List<ImDedupEntry>> byFullSha = new Dictionary<string, List<ImDedupEntry>>(StringComparer.OrdinalIgnoreCase);
+
+                    for (int i = 0; i < edgeCandidates.Count; i++)
+                    {
+                        ImDedupEntry ce = edgeCandidates[i];
+                        string fullSha;
+                        if (!inodeShaCache.TryGetValue(ce.NtfsFileKey, out fullSha))
+                        {
+                            fullSha = ComputeFullSha256HexSafe(ce.FullPath);
+                            inodeShaCache[ce.NtfsFileKey] = fullSha ?? "";
+                        }
+                        if (string.IsNullOrEmpty(fullSha)) continue;
+
+                        List<ImDedupEntry> shaBucket;
+                        if (!byFullSha.TryGetValue(fullSha, out shaBucket))
+                        {
+                            shaBucket = new List<ImDedupEntry>();
+                            byFullSha[fullSha] = shaBucket;
+                        }
+                        shaBucket.Add(ce);
+                    }
+
+                    foreach (KeyValuePair<string, List<ImDedupEntry>> skv in byFullSha)
+                    {
+                        List<ImDedupEntry> exactGroup = skv.Value;
+                        if (exactGroup.Count < 2) continue;
+
+                        // 选最早落地（或路径字典序稳定）的文件作为主母本 Master
+                        exactGroup.Sort(delegate(ImDedupEntry a, ImDedupEntry b)
+                        {
+                            int cmp = a.WriteUtc.CompareTo(b.WriteUtc);
+                            if (cmp != 0) return cmp;
+                            return string.Compare(a.FullPath, b.FullPath, StringComparison.OrdinalIgnoreCase);
+                        });
+
+                        ImDedupEntry master = exactGroup[0];
+                        if (master.LinkCount >= 950u) continue;
+
+                        int groupAdded = 0;
+                        for (int d = 1; d < exactGroup.Count; d++)
+                        {
+                            ImDedupEntry dup = exactGroup[d];
+                            // 同一 MFT FileIndex 表示已经硬链接到 Master，跳过！且仅对独占数据簇 (LinkCount == 1) 的冗余副本计入真实可省空间
+                            if (string.Equals(dup.NtfsFileKey, master.NtfsFileKey, StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            if (dup.LinkCount != 1u)
+                                continue;
+
+                            masterMap[dup.FullPath] = master.FullPath;
+                            stats.LogicalBytes += dup.LogicalBytes;
+                            stats.PhysicalBytes += dup.ClusterBytes;
+                            double ageDays = Math.Max(0.0, (DateTime.UtcNow - dup.WriteUtc).TotalDays);
+                            stats.WeightedAgeByteDays += ((double)dup.ClusterBytes * ageDays);
+                            if (dup.WriteUtc > stats.LatestWriteUtc)
+                                stats.LatestWriteUtc = dup.WriteUtc;
+                            stats.EligibleFiles.Add(dup.FullPath);
+
+                            CandidateFileEntry sample = new CandidateFileEntry();
+                            sample.FullPath = dup.FullPath;
+                            sample.FileName = Path.GetFileName(dup.FullPath);
+                            sample.Bytes = dup.ClusterBytes;
+                            sample.AgeDays = (int)Math.Floor(ageDays);
+                            stats.LargestSamples.Add(sample);
+                            groupAdded++;
+                        }
+
+                        if (groupAdded > 0)
+                            mergedGroups++;
+                    }
+                }
+            }
+
+            if (stats.EligibleFiles.Count == 0 || stats.PhysicalBytes < (isSandbox ? 16384L : 262144L))
+                return;
+
+            ScanCandidate cand = BuildCandidateFromStats(
+                "cand-" + (seq++),
+                rule,
+                string.IsNullOrEmpty(primaryHitDir) ? imRoots[0] : primaryHitDir,
+                baseRoot,
+                isSandbox,
+                stats,
+                false);
+            cand.HardLinkMasterByDuplicate = masterMap;
+            cand.ShortNote = string.Format("命中 {0} 组多群重复大附件（共 {1} 份冗余拷贝）· 0 删除无损合并", mergedGroups, stats.EligibleFiles.Count);
+            output.Add(cand);
+        }
+
+        private static void CollectImDedupEntriesRecursive(
+            string currentDir,
+            int depth,
+            int maxDepth,
+            long minBytes,
+            double minAgeDays,
+            List<ImDedupEntry> results,
+            int cap)
+        {
+            if (results.Count >= cap || depth > maxDepth || string.IsNullOrEmpty(currentDir))
+                return;
+
+            string dirLeaf = Path.GetFileName(currentDir) ?? "";
+            if (string.Equals(dirLeaf, "Thumb", StringComparison.OrdinalIgnoreCase))
+                return;
+
+            string dirL0;
+            if (SafetyAndRules.IsL0ForbiddenPath(currentDir, out dirL0))
+                return;
+
+            uint dirAttrs = Win32Native.GetRawAttributes(currentDir);
+            if (dirAttrs == Win32Native.INVALID_FILE_ATTRIBUTES || Win32Native.IsReparsePoint(dirAttrs))
+                return;
+
+            string[] files = null;
+            try { files = Directory.GetFiles(currentDir); }
+            catch { }
+            if (files != null)
+            {
+                for (int i = 0; i < files.Length && results.Count < cap; i++)
+                {
+                    string fp = files[i];
+                    string ext = Path.GetExtension(fp);
+                    if (string.IsNullOrEmpty(ext) || !IMMUTABLE_IM_DEDUP_EXTENSIONS.Contains(ext))
+                        continue;
+
+                    string fileL0;
+                    if (SafetyAndRules.IsL0ForbiddenPath(fp, out fileL0))
+                        continue;
+
+                    uint attrs;
+                    long logicalBytes, ticksUtc, clusterBytes;
+                    if (!Win32Native.TryInspectCleanTarget(fp, out attrs, out logicalBytes, out ticksUtc, out clusterBytes))
+                        continue;
+                    if ((attrs & Win32Native.FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+                        Win32Native.IsReparsePoint(attrs) ||
+                        Win32Native.IsCloudPlaceholder(attrs))
+                        continue;
+                    if (logicalBytes < minBytes || clusterBytes < minBytes)
+                        continue;
+
+                    DateTime writeUtc = ticksUtc > 0L ? new DateTime(ticksUtc, DateTimeKind.Utc) : DateTime.UtcNow;
+                    double ageDays = Math.Max(0.0, (DateTime.UtcNow - writeUtc).TotalDays);
+                    // 严格与 >=180 天的 #IM-COLD-CAPSULE 分区不重叠，且真机避开今日正在接收的附件
+                    if (ageDays < minAgeDays || ageDays >= 180.0)
+                        continue;
+
+                    string ntfsKey;
+                    uint links;
+                    if (!Win32Native.TryGetNtfsFileIdentity(fp, out ntfsKey, out links) ||
+                        string.IsNullOrEmpty(ntfsKey) || ntfsKey.Length < 9)
+                        continue;
+
+                    ImDedupEntry item = new ImDedupEntry();
+                    item.FullPath = fp;
+                    item.NtfsFileKey = ntfsKey;
+                    item.VolumeKey = ntfsKey.Substring(0, 8);
+                    item.LinkCount = links;
+                    item.LogicalBytes = logicalBytes;
+                    item.ClusterBytes = clusterBytes;
+                    item.WriteUtc = writeUtc;
+                    results.Add(item);
+                }
+            }
+
+            if (depth >= maxDepth) return;
+            string[] subs = null;
+            try { subs = Directory.GetDirectories(currentDir); }
+            catch { }
+            if (subs == null) return;
+            for (int i = 0; i < subs.Length && results.Count < cap; i++)
+            {
+                CollectImDedupEntriesRecursive(subs[i], depth + 1, maxDepth, minBytes, minAgeDays, results, cap);
+            }
+        }
+
+        private static string ComputeFastEdgeSignature(string filePath, long logicalBytes)
+        {
+            try
+            {
+                using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 8192))
+                {
+                    int headLen = (int)Math.Min(4096L, logicalBytes);
+                    byte[] buf = new byte[8192];
+                    int r1 = fs.Read(buf, 0, headLen);
+                    int r2 = 0;
+                    if (logicalBytes > 4096L)
+                    {
+                        long tailOffset = Math.Max(0L, logicalBytes - 4096L);
+                        fs.Seek(tailOffset, SeekOrigin.Begin);
+                        r2 = fs.Read(buf, headLen, 4096);
+                    }
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] digest = sha.ComputeHash(buf, 0, r1 + r2);
+                        return BitConverter.ToString(digest).Replace("-", "");
+                    }
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static string ComputeFullSha256HexSafe(string filePath)
+        {
+            try
+            {
+                using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536))
+                using (SHA256 sha = SHA256.Create())
+                {
+                    byte[] digest = sha.ComputeHash(fs);
+                    return BitConverter.ToString(digest).Replace("-", "");
+                }
+            }
+            catch
+            {
+                return "";
+            }
         }
 
         private static void ScanProjectArtifacts(
@@ -1568,8 +2388,34 @@ namespace SwiftClean
             long giantDirMinBytes = isSandbox ? (280L * 1024L) : (160L * 1024L * 1024L);
             long cutoff7dFt = DateTime.UtcNow.AddDays(-7).ToFileTimeUtc();
 
-            // 1. 构建全盘有代表性的分桶目录列表，并对超深大桶执行双层工作窃取分片（Work-Stealing Sub-Shards），消除单核长尾阻塞
+            // 1. 构建全盘有代表性的分桶目录列表（管理员态优先联动 P1-2 FSCTL_ENUM_USN_DATA 秒读 $MFT 消除盲区，非管理员无感回退 FindEx）
             List<string> lensBuckets = BuildFullDriveLensBuckets(baseRoot, isSandbox);
+            if (!isSandbox)
+            {
+                Win32Native.UsnVolumeTopology usnTopo;
+                if (Win32Native.TryEnumerateVolumeUsnTopology("C", 2, out usnTopo) && usnTopo != null)
+                {
+                    report.SurgeEngineLabel = string.Format("NTFS $MFT/USN 秒扫 ({0:N0}项)", usnTopo.TotalMftFiles);
+                    HashSet<string> existingSet = new HashSet<string>(lensBuckets, StringComparer.OrdinalIgnoreCase);
+                    for (int u = 0; u < usnTopo.MaterializedDirectories.Count && lensBuckets.Count < 260; u++)
+                    {
+                        string mDir = usnTopo.MaterializedDirectories[u];
+                        int directCnt;
+                        if (!usnTopo.DirectFileCounts.TryGetValue(mDir, out directCnt) || directCnt < 150)
+                            continue;
+                        string low = mDir.ToLowerInvariant();
+                        if (low.StartsWith("c:\\windows\\", StringComparison.Ordinal) ||
+                            low.Equals("c:\\windows", StringComparison.Ordinal) ||
+                            low.Equals("c:\\users", StringComparison.Ordinal) ||
+                            low.Equals("c:\\program files", StringComparison.Ordinal) ||
+                            low.Equals("c:\\program files (x86)", StringComparison.Ordinal) ||
+                            low.Equals("c:\\programdata", StringComparison.Ordinal))
+                            continue;
+                        if (existingSet.Add(mDir))
+                            lensBuckets.Add(mDir);
+                    }
+                }
+            }
             List<Win32Native.FastFoundFile> allLargeFiles = new List<Win32Native.FastFoundFile>();
             Win32Native.FastLensDirResult[] dirResults = ExecuteWorkStealingLensScan(
                 lensBuckets,
@@ -1643,7 +2489,7 @@ namespace SwiftClean
                 bucket.Add(ff);
             }
 
-            Dictionary<string, Tuple<int, string, bool>> dupMetaByPath = new Dictionary<string, Tuple<int, string, bool>>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, Tuple<int, string, bool, string>> dupMetaByPath = new Dictionary<string, Tuple<int, string, bool, string>>(StringComparer.OrdinalIgnoreCase);
 
             foreach (KeyValuePair<long, List<Win32Native.FastFoundFile>> kv in bySize)
             {
@@ -1700,10 +2546,11 @@ namespace SwiftClean
                             return b.LastWriteUtc.CompareTo(a.LastWriteUtc);
                         });
                         string shortHash = exactKv.Key.Length >= 8 ? exactKv.Key.Substring(0, 8) : exactKv.Key;
+                        string masterOrigPath = exactKv.Value[0].FullPath;
                         for (int idx = 0; idx < exactKv.Value.Count; idx++)
                         {
                             bool isRedundantCopy = (idx >= 1);
-                            dupMetaByPath[exactKv.Value[idx].FullPath] = new Tuple<int, string, bool>(exactKv.Value.Count, shortHash, isRedundantCopy);
+                            dupMetaByPath[exactKv.Value[idx].FullPath] = new Tuple<int, string, bool, string>(exactKv.Value.Count, shortHash, isRedundantCopy, masterOrigPath);
                         }
                     }
                 }
@@ -1717,7 +2564,7 @@ namespace SwiftClean
             for (int i = 0; i < dedupInputFiles.Count; i++)
             {
                 Win32Native.FastFoundFile ff = dedupInputFiles[i];
-                Tuple<int, string, bool> dupInfo;
+                Tuple<int, string, bool, string> dupInfo;
                 bool inDupGroup = dupMetaByPath.TryGetValue(ff.FullPath, out dupInfo);
                 if (!inDupGroup && ff.Bytes < largeMinBytes)
                     continue;
@@ -1743,17 +2590,37 @@ namespace SwiftClean
                     rf.DuplicateGroupCount = dupInfo.Item1;
                     rf.DuplicateHashShort = dupInfo.Item2;
                     rf.IsDuplicateCopy = dupInfo.Item3;
+                    rf.MasterOriginalPath = dupInfo.Item4;
 
                     string dupLockWhy = lockWhy;
                     bool dupSafeForVault = !isSysGiant && SafetyAndRules.IsSafeDuplicateCopyForVault(ff.FullPath, out dupLockWhy);
+                    string hlRejectWhy;
+                    bool dupSafeForHardlink = rf.IsDuplicateCopy && !isSysGiant &&
+                        SafetyAndRules.IsSafeDuplicateForHardlinkMerge(ff.FullPath, rf.MasterOriginalPath, out hlRejectWhy);
+                    rf.CanHardlinkMerge = dupSafeForHardlink;
 
                     if (rf.IsDuplicateCopy)
                     {
-                        rf.KindBadge = dupSafeForVault ? "重复多余 · 可移" : "软件组件 · 勿删";
-                        rf.CanMoveToVault = dupSafeForVault;
-                        rf.SafetyAdvice = dupSafeForVault
-                            ? string.Format("与保留的那份原件内容 100% 相同（共 {0} 份），勾选后可移入后悔仓省空间，随时能还原", rf.DuplicateGroupCount)
-                            : dupLockWhy;
+                        if (dupSafeForVault)
+                        {
+                            rf.KindBadge = dupSafeForHardlink ? "重复包 · 可移/可硬链" : "重复多余 · 可移";
+                            rf.CanMoveToVault = true;
+                            rf.SafetyAdvice = dupSafeForHardlink
+                                ? string.Format("与原件 100% 字节相同（共 {0} 份），可移入后悔仓，或点上方「硬链无损合并」保留双端文件立省空间", rf.DuplicateGroupCount)
+                                : string.Format("与保留的那份原件内容 100% 相同（共 {0} 份），勾选后可移入后悔仓省空间，随时能还原", rf.DuplicateGroupCount);
+                        }
+                        else if (dupSafeForHardlink)
+                        {
+                            rf.KindBadge = "只读大包 · 可硬链合并";
+                            rf.CanMoveToVault = false;
+                            rf.SafetyAdvice = string.Format("L0 保护禁止直接删移，但与同盘原件 100% 相同（共 {0} 份），点「硬链无损合并」两处照常读取、物理只占 1 份", rf.DuplicateGroupCount);
+                        }
+                        else
+                        {
+                            rf.KindBadge = "软件组件 · 勿删";
+                            rf.CanMoveToVault = false;
+                            rf.SafetyAdvice = dupLockWhy;
+                        }
                     }
                     else
                     {
@@ -1788,14 +2655,14 @@ namespace SwiftClean
             HashSet<string> actionableDupHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < items.Count; i++)
             {
-                if (items[i].IsDuplicateCopy && items[i].CanMoveToVault && !string.IsNullOrEmpty(items[i].DuplicateHashShort))
+                if (items[i].IsDuplicateCopy && (items[i].CanMoveToVault || items[i].CanHardlinkMerge) && !string.IsNullOrEmpty(items[i].DuplicateHashShort))
                     actionableDupHashes.Add(items[i].DuplicateHashShort);
             }
 
             items.Sort(delegate(RadarFileItem a, RadarFileItem b)
             {
-                bool aActionable = a.CanMoveToVault || (!string.IsNullOrEmpty(a.DuplicateHashShort) && actionableDupHashes.Contains(a.DuplicateHashShort));
-                bool bActionable = b.CanMoveToVault || (!string.IsNullOrEmpty(b.DuplicateHashShort) && actionableDupHashes.Contains(b.DuplicateHashShort));
+                bool aActionable = a.CanMoveToVault || a.CanHardlinkMerge || (!string.IsNullOrEmpty(a.DuplicateHashShort) && actionableDupHashes.Contains(a.DuplicateHashShort));
+                bool bActionable = b.CanMoveToVault || b.CanHardlinkMerge || (!string.IsNullOrEmpty(b.DuplicateHashShort) && actionableDupHashes.Contains(b.DuplicateHashShort));
                 if (aActionable != bActionable) return bActionable.CompareTo(aActionable);
                 int byBytes = b.Bytes.CompareTo(a.Bytes);
                 if (byBytes != 0) return byBytes;
@@ -1812,7 +2679,7 @@ namespace SwiftClean
             long honestDupBytes = 0;
             for (int i = 0; i < items.Count; i++)
             {
-                if (items[i].IsDuplicateCopy && items[i].CanMoveToVault)
+                if (items[i].IsDuplicateCopy && (items[i].CanMoveToVault || items[i].CanHardlinkMerge))
                 {
                     honestDupBytes += items[i].Bytes;
                     if (!string.IsNullOrEmpty(items[i].DuplicateHashShort))
@@ -2202,53 +3069,65 @@ namespace SwiftClean
             manifest.ExpiresAtIso = DateTime.Now.AddDays(vcfg.RetentionDays).ToString("o");
             manifest.VaultFolder = batchVaultDir;
 
-            for (int i = 0; i < report.RadarFiles.Count; i++)
+            bool sameVolRadar = IsSameDriveVolume(report.ScopeRoot ?? "C:\\", batchVaultDir);
+            bool payloadCreated = false;
+            using (BufferedVaultWalWriter walWriter = new BufferedVaultWalWriter(batchVaultDir))
             {
-                RadarFileItem rf = report.RadarFiles[i];
-                if (!rf.CanMoveToVault || !rf.IsCheckedForVault || rf.IsMoved)
-                    continue;
-                if (!File.Exists(rf.FullPath))
-                    continue;
-
-                SafetyAndRules.AssertMutationAllowed(report.Scope, report.ScopeRoot, rf.FullPath);
-                if (Win32Native.IsFileCurrentlyLocked(rf.FullPath))
+                for (int i = 0; i < report.RadarFiles.Count; i++)
                 {
-                    res.SkippedBusyFiles++;
-                    continue;
+                    RadarFileItem rf = report.RadarFiles[i];
+                    if (!rf.CanMoveToVault || !rf.IsCheckedForVault || rf.IsMoved)
+                        continue;
+
+                    uint attrs;
+                    long logicalBytes, ticks, physBytes;
+                    if (!Win32Native.TryInspectCleanTarget(rf.FullPath, out attrs, out logicalBytes, out ticks, out physBytes))
+                        continue;
+                    if (Win32Native.IsReparsePoint(attrs) || Win32Native.IsCloudPlaceholder(attrs))
+                        continue;
+
+                    SafetyAndRules.AssertMutationAllowed(report.Scope, report.ScopeRoot, rf.FullPath);
+
+                    try
+                    {
+                        if (!payloadCreated)
+                        {
+                            Directory.CreateDirectory(payloadDir);
+                            payloadCreated = true;
+                        }
+                        string destPath = Path.Combine(payloadDir, string.Format("{0:D4}_{1}", manifest.Files.Count + 1, Path.GetFileName(rf.FullPath)));
+
+                        VaultFileRecord rec = new VaultFileRecord();
+                        rec.OriginalPath = rf.FullPath;
+                        rec.VaultStoredPath = destPath;
+                        rec.Bytes = physBytes > 0 ? physBytes : logicalBytes;
+                        rec.LastWriteTicksUtc = ticks;
+                        rec.Sha256 = "";
+
+                        walWriter.WriteAhead(rec);
+                        string shaUnused;
+                        bool sameVolThis = IsSameDriveVolume(rf.FullPath, destPath);
+                        if (!Win32Native.TryTransferToVaultAtomic(rf.FullPath, destPath, sameVolThis && sameVolRadar, attrs, ticks, false, out shaUnused))
+                        {
+                            res.SkippedBusyFiles++;
+                            continue;
+                        }
+
+                        manifest.Files.Add(rec);
+                        manifest.TotalMovedBytes += rec.Bytes;
+
+                        rf.IsMoved = true;
+                        rf.IsCheckedForVault = false;
+                        res.ProcessedFiles++;
+                        res.VaultedBytes += rec.Bytes;
+                        res.ReclaimedPhysicalBytes += rec.Bytes;
+                    }
+                    catch
+                    {
+                        res.SkippedBusyFiles++;
+                    }
                 }
-
-                try
-                {
-                    Directory.CreateDirectory(payloadDir);
-                    FileInfo fi = new FileInfo(rf.FullPath);
-                    long bytes = fi.Length;
-                    long ticks = fi.LastWriteTimeUtc.Ticks;
-                    string destPath = Path.Combine(payloadDir, string.Format("{0:D4}_{1}", manifest.Files.Count + 1, fi.Name));
-
-                    VaultFileRecord rec = new VaultFileRecord();
-                    rec.OriginalPath = rf.FullPath;
-                    rec.VaultStoredPath = destPath;
-                    rec.Bytes = bytes;
-                    rec.LastWriteTicksUtc = ticks;
-                    rec.Sha256 = "";
-
-                    // v7.9 WAL 预写落盘：先记账再移动，断电/强退亦可 100% 归位
-                    AppendVaultWalEntry(batchVaultDir, rec);
-                    MoveFileAcrossVolumesSafe(rf.FullPath, destPath);
-
-                    manifest.Files.Add(rec);
-                    manifest.TotalMovedBytes += bytes;
-
-                    rf.IsMoved = true;
-                    rf.IsCheckedForVault = false;
-                    res.ProcessedFiles++;
-                    res.VaultedBytes += bytes;
-                    res.ReclaimedPhysicalBytes += bytes;
-                }
-                catch
-                {
-                    res.SkippedBusyFiles++;
-                }
+                walWriter.CheckpointHardware();
             }
 
             if (manifest.Files.Count > 0)
@@ -2265,6 +3144,276 @@ namespace SwiftClean
                 ? string.Format("已将 {0} 个大文件/重复副本安全迁入跨盘后悔舱，腾出 {1}。", res.ProcessedFiles, ByteFormatter.Format(res.ReclaimedPhysicalBytes))
                 : "未处理任何雷达文件（可能被进程占用或未勾选）。";
             return res;
+        }
+
+        /// <summary>
+        /// P2-1: 对同内容静态大文件/安装包/AI模型包执行 NTFS 原子硬链接无损合并（保留两处原路径照常读取，物理磁盘只占 1 份）。
+        /// </summary>
+        public ExecutionResult ExecuteDuplicateHardlinkMerge(ScanReport report, bool onlyCheckedOrAllEligible)
+        {
+            ExecutionResult res = new ExecutionResult();
+            if (report == null || report.RadarFiles == null || report.Scope == ExecutionScope.RealDriveAuditOnly)
+            {
+                res.Success = false;
+                res.Message = "只读模式下禁止修改文件链接。";
+                return res;
+            }
+
+            bool isSandbox = (report.Scope == ExecutionScope.SandboxTargetRange);
+            for (int i = 0; i < report.RadarFiles.Count; i++)
+            {
+                RadarFileItem rf = report.RadarFiles[i];
+                if (rf == null || !rf.IsDuplicateCopy || !rf.CanHardlinkMerge || rf.IsMoved || rf.IsHardlinkMerged)
+                    continue;
+                if (onlyCheckedOrAllEligible && !rf.IsCheckedForVault)
+                    continue;
+
+                if (isSandbox)
+                {
+                    if (string.IsNullOrEmpty(report.ScopeRoot) ||
+                        !SafetyAndRules.IsStrictlyInsideRoot(rf.FullPath, report.ScopeRoot) ||
+                        !SafetyAndRules.IsStrictlyInsideRoot(rf.MasterOriginalPath, report.ScopeRoot))
+                    {
+                        continue;
+                    }
+                }
+
+                string rejectWhy;
+                if (!SafetyAndRules.IsSafeDuplicateForHardlinkMerge(rf.FullPath, rf.MasterOriginalPath, out rejectWhy))
+                    continue;
+
+                long savedBytes;
+                if (Win32Native.TryHardLinkDeduplicateAtomic(rf.MasterOriginalPath, rf.FullPath, out savedBytes))
+                {
+                    rf.IsHardlinkMerged = true;
+                    rf.CanHardlinkMerge = false;
+                    rf.CanMoveToVault = false;
+                    rf.IsCheckedForVault = false;
+                    rf.KindBadge = "已硬链合并 (0占盘)";
+                    rf.SafetyAdvice = "已与同卷原件合并为同一物理存储节点，两处文件夹照常打开读取，不再双倍占盘";
+                    res.ProcessedFiles++;
+                    res.HardlinkDedupBytes += savedBytes;
+                    res.ReclaimedPhysicalBytes += savedBytes;
+                }
+                else
+                {
+                    res.SkippedBusyFiles++;
+                }
+            }
+
+            res.Success = res.ProcessedFiles > 0;
+            res.Message = res.Success
+                ? string.Format("已无损硬链合并 {0} 个重复大包，两处文件均原位保留，立省 {1} 物理空间。", res.ProcessedFiles, ByteFormatter.Format(res.ReclaimedPhysicalBytes))
+                : "暂无可硬链合并的静态重复副本（可能正被占用或已合并）。";
+            return res;
+        }
+
+        // ==================== P2-2: 零后台常驻（0 MB 内存）系统计划任务静默纯缓存瘦身 ====================
+        public const string WeeklySafeSlimTaskName = "SwiftClean_WeeklySafeSlim";
+
+        /// <summary>
+        /// 构建并严格校验 schtasks.exe 参数，物理阻断引号、换行与命令拼接注入，仅以普通用户权限 (LIMITED) 注册每周日低扰动任务。
+        /// </summary>
+        public static bool TryBuildSafeSchtasksArguments(string exePath, bool enable, out string arguments, out string error)
+        {
+            arguments = "";
+            error = null;
+            if (!enable)
+            {
+                arguments = "/Delete /TN \"" + WeeklySafeSlimTaskName + "\" /F";
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(exePath))
+            {
+                error = "程序路径为空";
+                return false;
+            }
+
+            char[] forbiddenChars = new char[] { '\"', '\'', '\r', '\n', '&', '|', ';', '`', '<', '>' };
+            if (exePath.IndexOfAny(forbiddenChars) >= 0)
+            {
+                error = "程序路径包含不安全特殊字符，已拦截计划任务注册";
+                return false;
+            }
+
+            string fullExe;
+            try { fullExe = Path.GetFullPath(exePath); }
+            catch
+            {
+                error = "程序路径格式不合法";
+                return false;
+            }
+
+            if (!fullExe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                error = "计划任务目标必须为 .exe 可执行文件";
+                return false;
+            }
+
+            string trPayload = "\\\"" + fullExe + "\\\" --cli auto-safe-slim";
+            arguments = "/Create /TN \"" + WeeklySafeSlimTaskName + "\" /TR \"" + trPayload + "\" /SC WEEKLY /D SUN /ST 12:30 /RL LIMITED /F";
+            return true;
+        }
+
+        public static bool QueryWeeklySafeSlimTaskEnabled(ExecutionScope scope, string sandboxRoot)
+        {
+            if (scope == ExecutionScope.SandboxTargetRange)
+            {
+                if (string.IsNullOrEmpty(sandboxRoot)) return false;
+                return File.Exists(Path.Combine(sandboxRoot, "_mock_weekly_slim_task.flag"));
+            }
+
+            try
+            {
+                string sysSchtasks = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe");
+                if (!File.Exists(sysSchtasks)) sysSchtasks = "schtasks.exe";
+                ProcessStartInfo psi = new ProcessStartInfo(sysSchtasks, "/Query /TN \"" + WeeklySafeSlimTaskName + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    if (!p.WaitForExit(2500))
+                    {
+                        try { p.Kill(); } catch { }
+                        return false;
+                    }
+                    return p.ExitCode == 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool SetWeeklySafeSlimTaskEnabled(ExecutionScope scope, string sandboxRoot, string exePath, bool enable, out string message)
+        {
+            message = "";
+            if (scope == ExecutionScope.RealDriveAuditOnly)
+            {
+                message = "只读模式下禁止修改系统计划任务。";
+                return false;
+            }
+
+            string args, err;
+            if (!TryBuildSafeSchtasksArguments(exePath, enable, out args, out err))
+            {
+                message = err;
+                return false;
+            }
+
+            if (scope == ExecutionScope.SandboxTargetRange)
+            {
+                if (string.IsNullOrEmpty(sandboxRoot))
+                {
+                    message = "靶场根目录未指定";
+                    return false;
+                }
+                string flagPath = Path.Combine(sandboxRoot, "_mock_weekly_slim_task.flag");
+                if (enable)
+                {
+                    File.WriteAllText(flagPath, args, Encoding.UTF8);
+                    message = "✓ 已注册每周日静默纯缓存瘦身计划（靶场模拟 · 平时 0 MB 内存常驻）。";
+                }
+                else
+                {
+                    if (File.Exists(flagPath)) File.Delete(flagPath);
+                    message = "✓ 已彻底解绑每周静默瘦身计划任务，零残留。";
+                }
+                return true;
+            }
+
+            try
+            {
+                string sysSchtasks = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe");
+                if (!File.Exists(sysSchtasks)) sysSchtasks = "schtasks.exe";
+                ProcessStartInfo psi = new ProcessStartInfo(sysSchtasks, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null)
+                    {
+                        message = "无法启动系统计划任务工具 schtasks.exe";
+                        return false;
+                    }
+                    string stdErr = p.StandardError.ReadToEnd();
+                    p.WaitForExit(5000);
+                    if (p.ExitCode != 0 && enable)
+                    {
+                        message = "注册计划任务未成功：" + (string.IsNullOrWhiteSpace(stdErr) ? ("ExitCode=" + p.ExitCode) : stdErr.Trim());
+                        return false;
+                    }
+                }
+                message = enable
+                    ? "✓ 已开启每周日 12:30 静默清纯缓存（借用系统计划任务秒开秒退，平时 0 MB 内存占用）"
+                    : "✓ 已关闭并彻底移除每周静默瘦身计划任务";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                message = "计划任务操作异常：" + ex.Message;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// P2-2: 无界面秒开秒退纯缓存瘦身执行器（--cli auto-safe-slim）。
+        /// 铁律：100% 仅勾选 S/A 级且 Strategy == DirectShred 的纯临时/渲染缓存，严禁触碰任何 B 级审慎项、WOF 压缩、硬链合并、系统命令或个人文件。
+        /// </summary>
+        public ExecutionResult RunHeadlessAutoSafeSlim(ExecutionScope scope, string customSandboxRoot, out int selectedSafeRules, out string auditLogPath)
+        {
+            selectedSafeRules = 0;
+            auditLogPath = "";
+            if (scope == ExecutionScope.RealDriveAuditOnly)
+            {
+                ExecutionResult denied = new ExecutionResult();
+                denied.Success = false;
+                denied.Message = "只读模式下禁止执行自动瘦身。";
+                return denied;
+            }
+
+            ScanReport report = Scan(scope, customSandboxRoot);
+            for (int i = 0; i < report.Candidates.Count; i++)
+            {
+                ScanCandidate c = report.Candidates[i];
+                bool isPureSafeCache =
+                    !c.IsLocked &&
+                    !c.IsExecuted &&
+                    !c.IsColdMediaCapsule &&
+                    string.IsNullOrEmpty(c.CautionBanner) &&
+                    c.Channel == ReclaimChannel.DirectShred &&
+                    c.Score != null &&
+                    (c.Score.Grade == SwiftGrade.S || c.Score.Grade == SwiftGrade.A);
+
+                c.IsChecked = isPureSafeCache;
+                if (isPureSafeCache) selectedSafeRules++;
+            }
+
+            ExecutionResult execRes = selectedSafeRules > 0
+                ? ExecuteSelected(report, false)
+                : new ExecutionResult { Success = true, Message = "当前无可清理的纯缓存文件。" };
+
+            try
+            {
+                string logDir = (scope == ExecutionScope.SandboxTargetRange && !string.IsNullOrEmpty(report.ScopeRoot))
+                    ? report.ScopeRoot
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SwiftClean");
+                Directory.CreateDirectory(logDir);
+                auditLogPath = Path.Combine(logDir, scope == ExecutionScope.SandboxTargetRange ? "_auto_slim_audit.log" : "auto_slim_audit.log");
+                string line = string.Format("{0:o} | AUTO_SAFE_SLIM | rules={1} | files={2} | reclaimed={3}" + Environment.NewLine,
+                    DateTime.Now, selectedSafeRules, execRes.ProcessedFiles, execRes.ReclaimedPhysicalBytes);
+                File.AppendAllText(auditLogPath, line, Encoding.UTF8);
+            }
+            catch { }
+
+            return execRes;
         }
 
         // ==================== 结构性治本扩容实验室：探测 + 进程预检 + 事务级软链热搬迁 ====================
@@ -2348,10 +3497,14 @@ namespace SwiftClean
                 ? new Tuple<string, string[]>[]
                 {
                     new Tuple<string, string[]>(Path.Combine(baseRoot, "AppData\\Local\\MockHeavyApp"), new string[] { "MockHeavyApp_NeverRunning" }),
-                    new Tuple<string, string[]>(Path.Combine(baseRoot, ".ollama\\models"), new string[] { "Ollama_Sandbox_NeverRunning" })
+                    new Tuple<string, string[]>(Path.Combine(baseRoot, ".ollama\\models"), new string[] { "Ollama_Sandbox_NeverRunning" }),
+                    new Tuple<string, string[]>(Path.Combine(baseRoot, "AppData\\Roaming\\Apple Computer\\MobileSync\\Backup"), new string[] { "iTunes_Sandbox_NeverRunning" }),
+                    new Tuple<string, string[]>(Path.Combine(baseRoot, "Apple\\MobileSync\\Backup"), new string[] { "AMPDevices_Sandbox_NeverRunning" })
                 }
                 : new Tuple<string, string[]>[]
                 {
+                    new Tuple<string, string[]>(Path.Combine(baseRoot, "AppData\\Roaming\\Apple Computer\\MobileSync\\Backup"), new string[] { "iTunes", "AppleMobileDeviceHelper", "AMPDevicesAgent" }),
+                    new Tuple<string, string[]>(Path.Combine(baseRoot, "Apple\\MobileSync\\Backup"), new string[] { "iTunes", "AppleMobileDeviceHelper", "AMPDevicesAgent" }),
                     new Tuple<string, string[]>(Path.Combine(baseRoot, "AppData\\Roaming\\Code"), new string[] { "Code" }),
                     new Tuple<string, string[]>(Path.Combine(baseRoot, "AppData\\Roaming\\Cursor"), new string[] { "Cursor" }),
                     new Tuple<string, string[]>(Path.Combine(baseRoot, "AppData\\Roaming\\Windsurf"), new string[] { "Windsurf" }),
@@ -2497,6 +3650,9 @@ namespace SwiftClean
             // P1-3: 发现官方 WinSxS 组件库安全回收 & 超 10 天 Windows.old 升级残留引导释放
             DiscoverWinSxSAndWindowsOldAdvices(baseRoot, isSandbox, report);
 
+            // P0-2: 发现 VSS 系统还原点历史卷影副本瘦身（保留最新 1 个还原点）与膨胀超标的 Windows.edb 搜索索引库紧缩
+            DiscoverVssAndSearchIndexAdvices(baseRoot, isSandbox, report);
+
             report.StructuralAdvices.Sort(delegate(StructuralAdviceItem a, StructuralAdviceItem b)
             {
                 if (a.IsOnlinePartitionExtendRule != b.IsOnlinePartitionExtendRule)
@@ -2505,6 +3661,10 @@ namespace SwiftClean
                     return b.IsHibernationRule.CompareTo(a.IsHibernationRule);
                 if (a.IsPagefileTuningRule != b.IsPagefileTuningRule)
                     return b.IsPagefileTuningRule.CompareTo(a.IsPagefileTuningRule);
+                if (a.IsVssShadowCleanupRule != b.IsVssShadowCleanupRule)
+                    return b.IsVssShadowCleanupRule.CompareTo(a.IsVssShadowCleanupRule);
+                if (a.IsSearchIndexCompactRule != b.IsSearchIndexCompactRule)
+                    return b.IsSearchIndexCompactRule.CompareTo(a.IsSearchIndexCompactRule);
                 if (a.IsVhdxCompactionRule != b.IsVhdxCompactionRule)
                     return b.IsVhdxCompactionRule.CompareTo(a.IsVhdxCompactionRule);
                 if (a.IsKnownFolderRedirectRule != b.IsKnownFolderRedirectRule)
@@ -2521,6 +3681,63 @@ namespace SwiftClean
                     return a.IsProcessRunning.CompareTo(b.IsProcessRunning);
                 return b.PotentialSaveBytes.CompareTo(a.PotentialSaveBytes);
             });
+        }
+
+        private static void DiscoverVssAndSearchIndexAdvices(string baseRoot, bool isSandbox, ScanReport report)
+        {
+            // 1) VSS 卷影副本旧系统还原点瘦身（永远保留最新 1 个还原点，仅存在 >=2 个还原点且可释放空间达标时展示）
+            long usedShadowBytes;
+            int totalShadows;
+            List<string> removableIds;
+            if (Win32Native.QueryVssShadowCopyStatus(isSandbox, baseRoot, out usedShadowBytes, out totalShadows, out removableIds) &&
+                removableIds != null && removableIds.Count > 0 && totalShadows >= 2)
+            {
+                long estSave = (usedShadowBytes * (long)removableIds.Count) / (long)Math.Max(1, totalShadows);
+                long minVssSave = isSandbox ? 65536L : 268435456L; // 真机可省 >= 256 MB 才提示
+                if (estSave >= minVssSave)
+                {
+                    StructuralAdviceItem vssItem = new StructuralAdviceItem();
+                    vssItem.Id = "struct-vss-shadow-old";
+                    vssItem.Kind = "留最新·清旧点";
+                    vssItem.IsVssShadowCleanupRule = true;
+                    vssItem.RemovableShadowCopyIds = removableIds;
+                    vssItem.KeptLatestShadowCount = 1;
+                    vssItem.Title = string.Format("系统还原点历史旧卷影副本 ({0} 个陈旧快照)", removableIds.Count);
+                    vssItem.Subtitle = "System Volume Information 隐形吃盘大户 · 严格保留最新 1 个还原点兜底，仅回收早期过期快照";
+                    vssItem.TargetPath = isSandbox ? Path.Combine(baseRoot, "MockVssShadow") : "C:\\System Volume Information";
+                    vssItem.DestinationPath = "";
+                    vssItem.CurrentBytes = usedShadowBytes;
+                    vssItem.PotentialSaveBytes = estSave;
+                    vssItem.BadgeText = "留最新 · 删旧点";
+                    vssItem.SafeCommand = "--cli silent-uac vss-cleanup";
+                    vssItem.RiskNote = string.Format("共检出 {0} 个还原点（总占 {1}），清理后仍保留最新 1 个系统还原点随时可回退。", totalShadows, ByteFormatter.Format(usedShadowBytes));
+                    report.StructuralAdvices.Add(vssItem);
+                }
+            }
+
+            // 2) Windows Search 膨胀全文索引库 (Windows.edb / Windows.db) 安全紧缩重建
+            string idxPath;
+            long idxPhysBytes;
+            long bloatThreshold = isSandbox ? 262144L : 1610612736L; // 真机膨胀 >= 1.5 GB 才提示紧缩
+            if (Win32Native.QueryWindowsSearchIndexStatus(isSandbox, baseRoot, out idxPath, out idxPhysBytes) &&
+                idxPhysBytes >= bloatThreshold)
+            {
+                long estSave = (long)(idxPhysBytes * 0.85);
+                StructuralAdviceItem searchItem = new StructuralAdviceItem();
+                searchItem.Id = "struct-search-index-bloat";
+                searchItem.Kind = "无损重置空库";
+                searchItem.IsSearchIndexCompactRule = true;
+                searchItem.Title = "Windows 搜索索引库异常膨胀 (" + Path.GetFileName(idxPath) + ")";
+                searchItem.Subtitle = "长期累积已删文件残影导致体积虚胖 · 安全暂停 WSearch 重置空库后后台无感重建";
+                searchItem.TargetPath = idxPath;
+                searchItem.DestinationPath = "";
+                searchItem.CurrentBytes = idxPhysBytes;
+                searchItem.PotentialSaveBytes = estSave;
+                searchItem.BadgeText = "重置瘦身";
+                searchItem.SafeCommand = "--cli silent-uac search-index-compact";
+                searchItem.RiskNote = "仅清理搜索缓存索引，不删除任何真实文档、邮件或桌面文件；系统空闲时自动重建新索引。";
+                report.StructuralAdvices.Add(searchItem);
+            }
         }
 
         private static string BuildSandboxMockPnputilText()
@@ -3077,6 +4294,28 @@ namespace SwiftClean
             }
         }
 
+        private static bool IsAnyProcessRunningByName(string procName)
+        {
+            if (string.IsNullOrEmpty(procName)) return false;
+            try
+            {
+                Process[] procs = Process.GetProcessesByName(procName);
+                bool hit = (procs != null && procs.Length > 0);
+                if (procs != null)
+                {
+                    for (int i = 0; i < procs.Length; i++)
+                    {
+                        try { procs[i].Dispose(); } catch { }
+                    }
+                }
+                return hit;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static string DetectRunningProcessName(string[] names)
         {
             if (names == null) return "";
@@ -3388,9 +4627,119 @@ namespace SwiftClean
             return false;
         }
 
+        public bool ExecuteVssShadowCleanupViaUac(ExecutionScope scope, StructuralAdviceItem item, Action<double, string> onProgress, out string message)
+        {
+            if (item == null || item.RemovableShadowCopyIds == null || item.RemovableShadowCopyIds.Count == 0)
+            {
+                message = "当前仅剩最新系统还原点，无需额外清理。";
+                return false;
+            }
+
+            List<string> safeIds = new List<string>();
+            for (int i = 0; i < item.RemovableShadowCopyIds.Count; i++)
+            {
+                string gid = (item.RemovableShadowCopyIds[i] ?? "").Trim();
+                if (Win32Native.IsSafeGuidToken(gid))
+                    safeIds.Add(gid);
+            }
+            if (safeIds.Count == 0)
+            {
+                message = "未检出可安全回收的旧卷影快照编号。";
+                return false;
+            }
+
+            if (scope == ExecutionScope.SandboxTargetRange)
+            {
+                if (onProgress != null) onProgress(0.45, "正在清理历史旧卷影...");
+                string mockState = Path.Combine(item.TargetPath, "vss_state.txt");
+                if (File.Exists(mockState))
+                {
+                    HashSet<string> dropSet = new HashSet<string>(safeIds, StringComparer.OrdinalIgnoreCase);
+                    string[] lines = File.ReadAllLines(mockState, Encoding.UTF8);
+                    List<string> keptLines = new List<string>();
+                    int origShadowLines = 0;
+                    int keptShadowLines = 0;
+                    long origUsed = item.CurrentBytes;
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string ln = (lines[i] ?? "").Trim();
+                        if (ln.StartsWith("SHADOW|", StringComparison.OrdinalIgnoreCase))
+                        {
+                            origShadowLines++;
+                            string[] parts = ln.Split('|');
+                            if (parts.Length >= 3 && dropSet.Contains(parts[1].Trim()))
+                                continue;
+                            keptShadowLines++;
+                            keptLines.Add(ln);
+                        }
+                        else if (!ln.StartsWith("USED_BYTES=", StringComparison.OrdinalIgnoreCase) && ln.Length > 0)
+                        {
+                            keptLines.Add(ln);
+                        }
+                    }
+                    long remainingUsed = (origShadowLines > 0)
+                        ? (origUsed * (long)keptShadowLines) / (long)origShadowLines
+                        : 0L;
+                    keptLines.Insert(0, "USED_BYTES=" + remainingUsed.ToString(CultureInfo.InvariantCulture));
+                    File.WriteAllLines(mockState, keptLines.ToArray(), Encoding.UTF8);
+                }
+                if (onProgress != null) onProgress(1.0, "✓ 已保留最新还原点");
+                message = string.Format("靶场验证通过：已回收 {0} 个旧卷影副本，并完好保留最新 1 个系统还原点。", safeIds.Count);
+                return true;
+            }
+
+            string idCsv = string.Join(",", safeIds.ToArray());
+            int code;
+            string err;
+            if (RunSilentSelfElevatedCli("--cli silent-uac vss-cleanup \"" + idCsv + "\"", onProgress, 180000, out code, out err))
+            {
+                message = string.Format("✓ 已安全清理 {0} 个历史旧系统还原点（最新 1 个还原点已完好保留）！", safeIds.Count);
+                return true;
+            }
+
+            message = string.IsNullOrEmpty(err) ? "未完成清理，请在弹窗中点击「是」同意授权。" : ("未能清理旧还原点：" + err);
+            return false;
+        }
+
+        public bool ExecuteSearchIndexCompactViaUac(ExecutionScope scope, StructuralAdviceItem item, Action<double, string> onProgress, out string message)
+        {
+            if (item == null || string.IsNullOrEmpty(item.TargetPath))
+            {
+                message = "未定位到 Windows 搜索索引数据库文件。";
+                return false;
+            }
+
+            if (scope == ExecutionScope.SandboxTargetRange)
+            {
+                if (onProgress != null) onProgress(0.4, "正在暂停索引服务并重置...");
+                string sbRoot = Path.GetFullPath(Path.Combine(item.TargetPath, "..\\..\\..\\..\\..\\.."));
+                SafetyAndRules.AssertMutationAllowed(scope, sbRoot, item.TargetPath);
+                if (File.Exists(item.TargetPath))
+                {
+                    File.WriteAllBytes(item.TargetPath, new byte[4096]);
+                }
+                if (onProgress != null) onProgress(1.0, "✓ 索引库已瘦身");
+                message = "靶场验证通过：膨胀的 Windows.edb 搜索索引库已安全紧缩重置。";
+                return true;
+            }
+
+            int code;
+            string err;
+            if (RunSilentSelfElevatedCli("--cli silent-uac search-index-compact", onProgress, 120000, out code, out err))
+            {
+                message = "✓ 已安全重置膨胀的 Windows 搜索索引库，释放空间立即到账（新索引将在系统空闲时后台重建）！";
+                return true;
+            }
+
+            message = string.IsNullOrEmpty(err) ? "未完成重置，请在弹窗中点击「是」同意授权。" : ("未能紧缩索引库：" + err);
+            return false;
+        }
+
         private static string GetFriendlyRelocationDisplayName(string dir, string fallbackAlias)
         {
             string low = (dir ?? "").Replace('/', '\\').ToLowerInvariant();
+            if (low.IndexOf("\\apple computer\\mobilesync\\backup", StringComparison.Ordinal) >= 0) return "Apple iPhone / iPad 整机备份库 (iTunes)";
+            if (low.IndexOf("\\apple\\mobilesync\\backup", StringComparison.Ordinal) >= 0) return "Apple iPhone / iPad 整机备份库 (Apple 设备)";
             if (low.IndexOf("\\.ollama\\models", StringComparison.Ordinal) >= 0) return "Ollama 本地大模型库";
             if (low.IndexOf("\\lm-studio\\models", StringComparison.Ordinal) >= 0 || low.IndexOf("\\.lmstudio\\models", StringComparison.Ordinal) >= 0) return "LM Studio 本地大模型库";
             if (low.IndexOf("\\.cache\\huggingface", StringComparison.Ordinal) >= 0) return "HuggingFace AI 模型库";
@@ -3420,6 +4769,10 @@ namespace SwiftClean
         {
             string trimmed = (dir ?? "").TrimEnd('\\', '/');
             string low = trimmed.Replace('/', '\\').ToLowerInvariant();
+            if (low.IndexOf("\\apple computer\\mobilesync\\backup", StringComparison.Ordinal) >= 0)
+                return "Apple_MobileSync_Backup";
+            if (low.IndexOf("\\apple\\mobilesync\\backup", StringComparison.Ordinal) >= 0)
+                return "AppleDevices_MobileSync_Backup";
             if (low.IndexOf("\\jianyingpro\\", StringComparison.Ordinal) >= 0)
                 return "JianyingPro_Cache";
             if (low.IndexOf("\\android\\sdk", StringComparison.Ordinal) >= 0)
@@ -3466,6 +4819,8 @@ namespace SwiftClean
                 return new string[] { "LM Studio" };
             if (p.IndexOf("\\Local\\JetBrains", StringComparison.OrdinalIgnoreCase) >= 0)
                 return new string[] { "idea64", "pycharm64", "webstorm64", "rider64", "goland64", "clion64" };
+            if (p.IndexOf("\\MobileSync\\Backup", StringComparison.OrdinalIgnoreCase) >= 0)
+                return new string[] { "iTunes", "AppleMobileDeviceHelper", "AMPDevicesAgent" };
             if (p.IndexOf("\\JianyingPro\\", StringComparison.OrdinalIgnoreCase) >= 0)
                 return new string[] { "JianyingPro", "VEDetector" };
             if (p.IndexOf("\\Formagic", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -3492,6 +4847,7 @@ namespace SwiftClean
             if (item == null || item.IsAlreadyJunction || item.IsAlreadyRedirected ||
                 item.IsHibernationRule || item.IsPagefileTuningRule || item.IsWinSxSCleanupRule ||
                 item.IsDriverCleanupRule || item.IsWindowsOldRule || item.IsVhdxCompactionRule ||
+                item.IsVssShadowCleanupRule || item.IsSearchIndexCompactRule ||
                 item.IsOnlinePartitionExtendRule || item.IsKnownFolderRedirectRule || item.IsWslDistroRelocationRule)
             {
                 return false;
@@ -4243,19 +5599,45 @@ namespace SwiftClean
                         TryHealVaultBatchDirectory(batchDirs[i], cfg.RetentionDays);
                     }
                     string mf = Path.Combine(batchDirs[i], "manifest.json");
-                    if (!File.Exists(mf) || !seenManifests.Add(mf)) continue;
+                    uint mfAttrs;
+                    long mfLen, mfTicks, mfPhys;
+                    if (!Win32Native.TryInspectCleanTarget(mf, out mfAttrs, out mfLen, out mfTicks, out mfPhys) || !seenManifests.Add(mf))
+                        continue;
+
                     try
                     {
-                        VaultBatchManifest m = serializer.Deserialize<VaultBatchManifest>(File.ReadAllText(mf, Encoding.UTF8));
-                        if (m == null || m.Files == null || m.Files.Count == 0) continue;
+                        string batchIdMeta, createdIsoMeta, snoozeIsoMeta, sampleMeta;
+                        int fileCountMeta;
+                        long totalBytesMeta;
+
+                        if (!TryReadVaultSummaryMeta(
+                            batchDirs[i],
+                            mfTicks,
+                            out batchIdMeta,
+                            out createdIsoMeta,
+                            out snoozeIsoMeta,
+                            out fileCountMeta,
+                            out totalBytesMeta,
+                            out sampleMeta))
+                        {
+                            VaultBatchManifest m = serializer.Deserialize<VaultBatchManifest>(File.ReadAllText(mf, Encoding.UTF8));
+                            if (m == null || m.Files == null || m.Files.Count == 0) continue;
+                            batchIdMeta = m.BatchId ?? Path.GetFileName(batchDirs[i]);
+                            createdIsoMeta = m.CreatedAtIso ?? "";
+                            snoozeIsoMeta = m.SnoozeUntilIso ?? "";
+                            fileCountMeta = m.Files.Count;
+                            totalBytesMeta = m.TotalMovedBytes;
+                            sampleMeta = BuildVaultSampleNamesSummary(m.Files);
+                            WriteVaultSummaryMeta(batchDirs[i], mf, m);
+                        }
 
                         VaultBatchSummary s = new VaultBatchSummary();
-                        s.BatchId = m.BatchId ?? Path.GetFileName(batchDirs[i]);
+                        s.BatchId = !string.IsNullOrEmpty(batchIdMeta) ? batchIdMeta : Path.GetFileName(batchDirs[i]);
                         s.ManifestPath = mf;
                         s.VaultFolder = batchDirs[i];
 
                         DateTime dtParsed;
-                        DateTime createdUtc = DateTime.TryParse(m.CreatedAtIso, out dtParsed)
+                        DateTime createdUtc = DateTime.TryParse(createdIsoMeta, out dtParsed)
                             ? dtParsed.ToUniversalTime()
                             : Directory.GetCreationTimeUtc(batchDirs[i]);
 
@@ -4266,25 +5648,16 @@ namespace SwiftClean
 
                         bool isSnoozed = false;
                         DateTime snoozeUtc;
-                        if (!string.IsNullOrEmpty(m.SnoozeUntilIso) && DateTime.TryParse(m.SnoozeUntilIso, out snoozeUtc))
+                        if (!string.IsNullOrEmpty(snoozeIsoMeta) && DateTime.TryParse(snoozeIsoMeta, out snoozeUtc))
                         {
                             if (nowUtc < snoozeUtc.ToUniversalTime())
                                 isSnoozed = true;
                         }
 
                         s.IsExpiredAdvisoryDue = (s.AgeDays >= cfg.RetentionDays) && !isSnoozed;
-                        s.FileCount = m.Files.Count;
-                        s.TotalBytes = m.TotalMovedBytes;
-
-                        List<string> sampleNames = new List<string>();
-                        for (int k = 0; k < Math.Min(3, m.Files.Count); k++)
-                        {
-                            string fn = Path.GetFileName(m.Files[k].OriginalPath ?? "");
-                            if (!string.IsNullOrEmpty(fn)) sampleNames.Add(fn);
-                        }
-                        s.SampleNamesSummary = sampleNames.Count > 0
-                            ? (string.Join("、", sampleNames.ToArray()) + (m.Files.Count > 3 ? string.Format(" 等 {0} 个文件", m.Files.Count) : ""))
-                            : (m.Files.Count + " 个文件");
+                        s.FileCount = fileCountMeta;
+                        s.TotalBytes = totalBytesMeta;
+                        s.SampleNamesSummary = !string.IsNullOrEmpty(sampleMeta) ? sampleMeta : (fileCountMeta + " 个文件");
 
                         if (s.IsExpiredAdvisoryDue)
                         {
@@ -4329,6 +5702,7 @@ namespace SwiftClean
                     {
                         m.SnoozeUntilIso = snoozeIso;
                         File.WriteAllText(vb.ManifestPath, js.Serialize(m), Encoding.UTF8);
+                        WriteVaultSummaryMeta(Path.GetDirectoryName(vb.ManifestPath) ?? vb.VaultFolder, vb.ManifestPath, m);
                         anyOk = true;
                     }
                 }
@@ -4698,8 +6072,11 @@ namespace SwiftClean
             if (report == null) return;
             Stopwatch sw = Stopwatch.StartNew();
 
-            bool directUsn = !isSandbox && Win32Native.CanQueryNtfsUsnJournalDirect("C");
-            report.SurgeEngineLabel = directUsn ? "NTFS $MFT/USN 卷直通" : "FindEx 单遍共享流";
+            if (string.IsNullOrEmpty(report.SurgeEngineLabel) || report.SurgeEngineLabel == "FindEx极速流")
+            {
+                bool directUsn = !isSandbox && Win32Native.CanQueryNtfsUsnJournalDirect("C");
+                report.SurgeEngineLabel = directUsn ? "NTFS $MFT/USN 卷直通" : "FindEx 单遍共享流";
+            }
 
             List<string> candidateDirs = CollectSurgeCandidateDirectories(baseUserRoot, isSandbox);
             if (candidateDirs.Count == 0)
@@ -5141,6 +6518,14 @@ namespace SwiftClean
             ScanReport report,
             bool useSafeVaultForAllDeletions)
         {
+            return ExecuteSelected(report, useSafeVaultForAllDeletions, null);
+        }
+
+        public ExecutionResult ExecuteSelected(
+            ScanReport report,
+            bool useSafeVaultForAllDeletions,
+            Action<int, int, long, string> onProgress)
+        {
             ExecutionResult result = new ExecutionResult();
             if (report == null)
             {
@@ -5161,13 +6546,16 @@ namespace SwiftClean
             string vaultRoot = GetDefaultVaultRoot(report.Scope, report.ScopeRoot);
             bool isSandbox = (report.Scope == ExecutionScope.SandboxTargetRange);
 
-            // v8.4 ToC 单盘防假清理 & 后悔仓容量预检：统计本次拟走后悔仓的总字节并校验目标盘非 C: 且空间充足
+            // v8.4 ToC 单盘防假清理 & 后悔仓容量预检：统计本次拟走后悔仓的总字节与待处理总文件数
             long plannedVaultBytes = 0;
+            int totalPlannedFiles = 0;
             for (int pIdx = 0; pIdx < report.Candidates.Count; pIdx++)
             {
                 ScanCandidate pc = report.Candidates[pIdx];
                 if (!pc.IsChecked || pc.IsLocked || pc.IsExecuted) continue;
-                if (pc.Channel == ReclaimChannel.WofCompress) continue;
+                int excludedCnt = (pc.ExcludedFilePaths != null) ? pc.ExcludedFilePaths.Count : 0;
+                totalPlannedFiles += Math.Max(0, pc.EligibleFiles.Count - excludedCnt);
+                if (pc.Channel == ReclaimChannel.WofCompress || pc.Channel == ReclaimChannel.HardLinkDedup) continue;
                 if (pc.Channel == ReclaimChannel.CrossDriveVault || useSafeVaultForAllDeletions || isSandbox)
                     plannedVaultBytes += Math.Max(0L, pc.EffectiveSaveBytes);
             }
@@ -5197,195 +6585,301 @@ namespace SwiftClean
             }
 
             string batchVaultDir = Path.Combine(vaultRoot, batchId);
+            string payloadDir = Path.Combine(batchVaultDir, "payload");
+            bool payloadDirCreated = false;
+            object manifestSync = new object();
+            int vaultFileSeq = 0;
+            int globalVisitedFiles = 0;
+            long globalReclaimedLive = 0;
+            int lastProgressTick = Environment.TickCount - 100;
+
             VaultBatchManifest manifest = new VaultBatchManifest();
             manifest.BatchId = batchId;
             manifest.CreatedAtIso = DateTime.Now.ToString("o");
             manifest.ExpiresAtIso = DateTime.Now.AddDays(vcfg.RetentionDays).ToString("o");
             manifest.VaultFolder = batchVaultDir;
 
-            for (int i = 0; i < report.Candidates.Count; i++)
+            using (BufferedVaultWalWriter walWriter = new BufferedVaultWalWriter(batchVaultDir))
             {
-                ScanCandidate cand = report.Candidates[i];
-                if (!cand.IsChecked || cand.IsLocked || cand.IsExecuted)
-                    continue;
-
-                long itemSaved = 0;
-                int itemProcessed = 0;
-                bool computeHash = isSandbox || cand.EligibleFiles.Count <= 120;
-                HashSet<string> capsuleSourceDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                // v8.0 多核并行内核透明瘦身：WOF 压缩走 4 线程并发 IOCTL + 原子物理簇差值汇总
-                if (cand.Channel == ReclaimChannel.WofCompress && cand.EligibleFiles.Count > 1)
+                for (int i = 0; i < report.Candidates.Count; i++)
                 {
-                    int skippedBusyLocal = 0;
-                    ParallelOptions wofPo = new ParallelOptions();
-                    wofPo.MaxDegreeOfParallelism = 4;
-                    Parallel.For(0, cand.EligibleFiles.Count, wofPo, delegate(int fIdx)
+                    ScanCandidate cand = report.Candidates[i];
+                    if (!cand.IsChecked || cand.IsLocked || cand.IsExecuted)
+                        continue;
+
+                    int eligibleCount = cand.EligibleFiles.Count;
+                    if (eligibleCount == 0)
+                        continue;
+
+                    bool candIsWof = (cand.Channel == ReclaimChannel.WofCompress);
+                    bool candIsHardLink = (cand.Channel == ReclaimChannel.HardLinkDedup);
+                    bool candUsesVault = !candIsWof && !candIsHardLink && ((cand.Channel == ReclaimChannel.CrossDriveVault && vaultReady) || (useSafeVaultForAllDeletions && vaultReady) || isSandbox);
+
+                    if (candUsesVault && !payloadDirCreated)
                     {
-                        if (Win32Native.ScanCancelRequested) return;
+                        Directory.CreateDirectory(payloadDir);
+                        payloadDirCreated = true;
+                    }
+
+                    // v8.7.2 剔除“文件数<=120即全量预读计算SHA-256再二次读取拷贝”的双倍I/O陷阱；沙箱自检也在单次拷贝流内完成SHA-256
+                    bool computeHash = isSandbox;
+                    long itemSaved = 0;
+                    int itemProcessed = 0;
+                    int skippedBusyLocal = 0;
+                    HashSet<string> capsuleSourceDirs = cand.IsColdMediaCapsule
+                        ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                        : null;
+                    SecurityException securityAbort = null;
+                    string candTitle = cand.Title ?? "";
+
+                    if (onProgress != null)
+                    {
+                        try { onProgress(Volatile.Read(ref globalVisitedFiles), Math.Max(1, totalPlannedFiles), Interlocked.Read(ref globalReclaimedLive), candTitle); }
+                        catch { }
+                    }
+
+                    Action<int, ParallelLoopState> processOneFile = delegate(int fIdx, ParallelLoopState loopState)
+                    {
+                        if (Volatile.Read(ref securityAbort) != null)
+                        {
+                            if (loopState != null) loopState.Stop();
+                            return;
+                        }
+
                         string filePath = cand.EligibleFiles[fIdx];
                         if (cand.ExcludedFilePaths != null && cand.ExcludedFilePaths.Contains(filePath))
                             return;
-                        if (!File.Exists(filePath))
-                            return;
+
                         try
                         {
                             SafetyAndRules.AssertMutationAllowed(report.Scope, report.ScopeRoot, filePath);
-                            uint attrs = Win32Native.GetRawAttributes(filePath);
-                            if (Win32Native.IsReparsePoint(attrs) || Win32Native.IsCloudPlaceholder(attrs))
-                                return;
-                            if (Win32Native.IsFileCurrentlyLocked(filePath))
+                        }
+                        catch (SecurityException secEx)
+                        {
+                            Interlocked.CompareExchange(ref securityAbort, secEx, null);
+                            if (loopState != null) loopState.Stop();
+                            return;
+                        }
+
+                        uint attrs;
+                        long logicalBytes, ticksUtc, physBefore;
+                        if (!Win32Native.TryInspectCleanTarget(filePath, out attrs, out logicalBytes, out ticksUtc, out physBefore))
+                            return;
+
+                        if (Win32Native.IsReparsePoint(attrs) || Win32Native.IsCloudPlaceholder(attrs))
+                            return;
+
+                        try
+                        {
+                            if (candIsWof)
                             {
-                                Interlocked.Increment(ref skippedBusyLocal);
-                                return;
+                                if (Win32Native.IsFileCurrentlyLocked(filePath))
+                                {
+                                    Interlocked.Increment(ref skippedBusyLocal);
+                                }
+                                else
+                                {
+                                    long wofSaved;
+                                    if (Win32Native.TryWofCompressFile(filePath, out wofSaved) && wofSaved > 0)
+                                    {
+                                        Interlocked.Add(ref itemSaved, wofSaved);
+                                        Interlocked.Add(ref globalReclaimedLive, wofSaved);
+                                        Interlocked.Increment(ref itemProcessed);
+                                    }
+                                }
                             }
-                            long wofSaved;
-                            if (Win32Native.TryWofCompressFile(filePath, out wofSaved) && wofSaved > 0)
+                            else if (candIsHardLink)
                             {
-                                Interlocked.Add(ref itemSaved, wofSaved);
-                                Interlocked.Increment(ref itemProcessed);
+                                string masterPath = null;
+                                if (cand.HardLinkMasterByDuplicate != null)
+                                    cand.HardLinkMasterByDuplicate.TryGetValue(filePath, out masterPath);
+
+                                if (string.IsNullOrEmpty(masterPath) || !File.Exists(masterPath))
+                                {
+                                    Interlocked.Increment(ref skippedBusyLocal);
+                                }
+                                else
+                                {
+                                    SafetyAndRules.AssertMutationAllowed(report.Scope, report.ScopeRoot, masterPath);
+                                    long hlSaved;
+                                    if (Win32Native.TryHardLinkDeduplicateAtomic(masterPath, filePath, out hlSaved))
+                                    {
+                                        if (hlSaved > 0)
+                                        {
+                                            Interlocked.Add(ref itemSaved, hlSaved);
+                                            Interlocked.Add(ref globalReclaimedLive, hlSaved);
+                                        }
+                                        Interlocked.Increment(ref itemProcessed);
+                                    }
+                                    else
+                                    {
+                                        Interlocked.Increment(ref skippedBusyLocal);
+                                    }
+                                }
+                            }
+                            else if (candUsesVault)
+                            {
+                                int seq = Interlocked.Increment(ref vaultFileSeq);
+                                string storedName = string.Format("{0:D6}_{1}", seq, Path.GetFileName(filePath));
+                                string destPath = Path.Combine(payloadDir, storedName);
+
+                                VaultFileRecord rec = new VaultFileRecord();
+                                rec.OriginalPath = filePath;
+                                rec.VaultStoredPath = destPath;
+                                rec.Bytes = physBefore;
+                                rec.LastWriteTicksUtc = ticksUtc;
+                                rec.Sha256 = "";
+
+                                // 严格预写日志顺序：搬移前先推入 OS 内核缓存，随后执行无锁单句柄独占搬移 + 原位删除校验
+                                walWriter.WriteAhead(rec);
+
+                                string shaHex;
+                                bool sameVol = IsSameDriveVolume(filePath, destPath);
+                                if (Win32Native.TryTransferToVaultAtomic(filePath, destPath, sameVol, attrs, ticksUtc, computeHash, out shaHex))
+                                {
+                                    rec.Sha256 = shaHex ?? "";
+                                    lock (manifestSync)
+                                    {
+                                        manifest.Files.Add(rec);
+                                        manifest.TotalMovedBytes += physBefore;
+                                        if (capsuleSourceDirs != null)
+                                        {
+                                            string srcParent = Path.GetDirectoryName(filePath);
+                                            if (!string.IsNullOrEmpty(srcParent))
+                                                capsuleSourceDirs.Add(srcParent);
+                                        }
+                                    }
+                                    Interlocked.Add(ref itemSaved, physBefore);
+                                    Interlocked.Add(ref globalReclaimedLive, physBefore);
+                                    Interlocked.Increment(ref itemProcessed);
+                                }
+                                else
+                                {
+                                    Interlocked.Increment(ref skippedBusyLocal);
+                                }
+                            }
+                            else
+                            {
+                                if (Win32Native.TryDeleteFileExclusiveAtomic(filePath, attrs))
+                                {
+                                    Interlocked.Add(ref itemSaved, physBefore);
+                                    Interlocked.Add(ref globalReclaimedLive, physBefore);
+                                    Interlocked.Increment(ref itemProcessed);
+                                }
+                                else
+                                {
+                                    Interlocked.Increment(ref skippedBusyLocal);
+                                }
                             }
                         }
                         catch
                         {
                             Interlocked.Increment(ref skippedBusyLocal);
                         }
-                    });
-                    result.WofSavedBytes += itemSaved;
-                    result.SkippedBusyFiles += skippedBusyLocal;
-                }
-                else
-                {
-                    for (int f = 0; f < cand.EligibleFiles.Count; f++)
+
+                        int visitedNow = Interlocked.Increment(ref globalVisitedFiles);
+                        if (onProgress != null)
+                        {
+                            int nowTick = Environment.TickCount;
+                            int prevTick = Volatile.Read(ref lastProgressTick);
+                            if (unchecked(nowTick - prevTick) >= 33 &&
+                                Interlocked.CompareExchange(ref lastProgressTick, nowTick, prevTick) == prevTick)
+                            {
+                                try { onProgress(visitedNow, Math.Max(visitedNow, totalPlannedFiles), Interlocked.Read(ref globalReclaimedLive), candTitle); }
+                                catch { }
+                            }
+                        }
+                    };
+
+                    if (eligibleCount <= 2)
                     {
-                        string filePath = cand.EligibleFiles[f];
-                        if (cand.ExcludedFilePaths != null && cand.ExcludedFilePaths.Contains(filePath))
-                            continue;
-                        if (!File.Exists(filePath))
-                            continue;
-
-                        SafetyAndRules.AssertMutationAllowed(report.Scope, report.ScopeRoot, filePath);
-
-                        uint attrs = Win32Native.GetRawAttributes(filePath);
-                        if (Win32Native.IsReparsePoint(attrs) || Win32Native.IsCloudPlaceholder(attrs))
-                            continue;
-
-                        if (Win32Native.IsFileCurrentlyLocked(filePath))
+                        for (int f = 0; f < eligibleCount; f++)
                         {
-                            result.SkippedBusyFiles++;
-                            continue;
-                        }
-
-                        try
-                        {
-                            FileInfo fi = new FileInfo(filePath);
-                            long physBefore = Win32Native.GetPhysicalClusterSize(filePath, fi.Length);
-
-                            if (cand.Channel == ReclaimChannel.WofCompress)
-                            {
-                                long wofSaved;
-                                // v7.9 P0 真实物理簇记账：严格按压缩前后真实差值统计，彻底剔除 38% 估算兜底
-                                if (Win32Native.TryWofCompressFile(filePath, out wofSaved) && wofSaved > 0)
-                                {
-                                    itemSaved += wofSaved;
-                                    result.WofSavedBytes += wofSaved;
-                                    itemProcessed++;
-                                }
-                            }
-                            else if ((cand.Channel == ReclaimChannel.CrossDriveVault && vaultReady) || (useSafeVaultForAllDeletions && vaultReady) || isSandbox)
-                            {
-                                string payloadDir = Path.Combine(batchVaultDir, "payload");
-                                Directory.CreateDirectory(payloadDir);
-                                string storedName = string.Format("{0:D6}_{1}", manifest.Files.Count + 1, Path.GetFileName(filePath));
-                                string destPath = Path.Combine(payloadDir, storedName);
-                                string sha = computeHash ? ComputeSha256(filePath) : "";
-                                long ticks = fi.LastWriteTimeUtc.Ticks;
-
-                                VaultFileRecord rec = new VaultFileRecord();
-                                rec.OriginalPath = filePath;
-                                rec.VaultStoredPath = destPath;
-                                rec.Bytes = physBefore;
-                                rec.LastWriteTicksUtc = ticks;
-                                rec.Sha256 = sha;
-
-                                // v7.9 P0 预写式日志 (WAL)：每次跨卷移动前先持久化原路径映射，中途断电/强退零孤儿
-                                AppendVaultWalEntry(batchVaultDir, rec);
-                                MoveFileAcrossVolumesSafe(filePath, destPath);
-                                if (cand.IsColdMediaCapsule)
-                                {
-                                    string srcParent = Path.GetDirectoryName(filePath);
-                                    if (!string.IsNullOrEmpty(srcParent))
-                                        capsuleSourceDirs.Add(srcParent);
-                                }
-
-                                manifest.Files.Add(rec);
-                                manifest.TotalMovedBytes += physBefore;
-
-                                itemSaved += physBefore;
-                                if (cand.Channel == ReclaimChannel.CrossDriveVault)
-                                    result.VaultedBytes += physBefore;
-                                else
-                                    result.ShreddedBytes += physBefore;
-                                itemProcessed++;
-                            }
-                            else
-                            {
-                                File.Delete(filePath);
-                                itemSaved += physBefore;
-                                result.ShreddedBytes += physBefore;
-                                itemProcessed++;
-                            }
-                        }
-                        catch
-                        {
-                            result.SkippedBusyFiles++;
+                            processOneFile(f, null);
+                            if (securityAbort != null) break;
                         }
                     }
-                }
-
-                if (itemProcessed > 0)
-                {
-                    if (cand.IsColdMediaCapsule && capsuleSourceDirs.Count > 0)
-                    {
-                        foreach (string cDir in capsuleSourceDirs)
-                        {
-                            try
-                            {
-                                if (Directory.Exists(cDir))
-                                {
-                                    string notePath = Path.Combine(cDir, CAPSULE_BREADCRUMB_FILENAME);
-                                    string noteBody = string.Format(
-                                        "【敏清 SwiftClean · 冷媒体时间胶囊指引】\r\n该目录内超 180 天未访问的历史视频/原图已零风险迁入跨盘后悔仓：\r\n批次编号：{0}\r\n存放路径：{1}\r\n如需回看，打开敏清 SwiftClean 左侧【后悔仓】点击该批次的「原路归位」即可无损还原至此目录。\r\n",
-                                        batchId,
-                                        batchVaultDir);
-                                    File.WriteAllText(notePath, noteBody, Encoding.UTF8);
-                                }
-                            }
-                            catch { }
-                        }
-                    }
-
-                    cand.IsExecuted = true;
-                    cand.IsChecked = false;
-                    cand.EstimatedSaveBytes = itemSaved;
-                    if (cand.Channel == ReclaimChannel.WofCompress)
-                        cand.ExecutedBadge = "已无损压实 · 省 " + ByteFormatter.Format(itemSaved);
-                    else if ((cand.Channel == ReclaimChannel.CrossDriveVault && vaultReady) || (useSafeVaultForAllDeletions && vaultReady) || isSandbox)
-                        cand.ExecutedBadge = "已迁入跨盘后悔舱 · 省 " + ByteFormatter.Format(itemSaved);
                     else
-                        cand.ExecutedBadge = "已直接释放 · 省 " + ByteFormatter.Format(itemSaved);
+                    {
+                        ParallelOptions po = new ParallelOptions();
+                        po.MaxDegreeOfParallelism = (candIsWof || candIsHardLink) ? 4 : (candUsesVault ? 4 : 6);
+                        Parallel.For(0, eligibleCount, po, processOneFile);
+                    }
 
-                    result.ProcessedFiles += itemProcessed;
-                    result.ReclaimedPhysicalBytes += itemSaved;
+                    if (securityAbort != null)
+                        throw securityAbort;
+
+                    if (candUsesVault)
+                        walWriter.CheckpointHardware();
+
+                    result.SkippedBusyFiles += skippedBusyLocal;
+                    if (candIsWof || candIsHardLink)
+                        result.WofSavedBytes += itemSaved;
+                    else if (candUsesVault && cand.Channel == ReclaimChannel.CrossDriveVault)
+                        result.VaultedBytes += itemSaved;
+                    else
+                        result.ShreddedBytes += itemSaved;
+
+                    if (itemProcessed > 0)
+                    {
+                        if (cand.IsColdMediaCapsule && capsuleSourceDirs != null && capsuleSourceDirs.Count > 0)
+                        {
+                            foreach (string cDir in capsuleSourceDirs)
+                            {
+                                try
+                                {
+                                    if (Directory.Exists(cDir))
+                                    {
+                                        string notePath = Path.Combine(cDir, CAPSULE_BREADCRUMB_FILENAME);
+                                        string noteBody = string.Format(
+                                            "【敏清 SwiftClean · 冷媒体时间胶囊指引】\r\n该目录内超 180 天未访问的历史视频/原图已零风险迁入跨盘后悔仓：\r\n批次编号：{0}\r\n存放路径：{1}\r\n如需回看，打开敏清 SwiftClean 左侧【后悔仓】点击该批次的「原路归位」即可无损还原至此目录。\r\n",
+                                            batchId,
+                                            batchVaultDir);
+                                        File.WriteAllText(notePath, noteBody, Encoding.UTF8);
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+
+                        cand.IsExecuted = true;
+                        cand.IsChecked = false;
+                        cand.EstimatedSaveBytes = itemSaved;
+                        if (candIsWof)
+                            cand.ExecutedBadge = "已无损压实 · 省 " + ByteFormatter.Format(itemSaved);
+                        else if (candIsHardLink)
+                            cand.ExecutedBadge = "已无损合并 · 省 " + ByteFormatter.Format(itemSaved);
+                        else if (candUsesVault)
+                            cand.ExecutedBadge = "已迁入跨盘后悔舱 · 省 " + ByteFormatter.Format(itemSaved);
+                        else
+                            cand.ExecutedBadge = "已直接释放 · 省 " + ByteFormatter.Format(itemSaved);
+
+                        result.ProcessedFiles += itemProcessed;
+                        result.ReclaimedPhysicalBytes += itemSaved;
+                    }
                 }
             }
 
             if (manifest.Files.Count > 0)
             {
+                manifest.Files.Sort(delegate(VaultFileRecord a, VaultFileRecord b)
+                {
+                    return string.Compare(a.VaultStoredPath, b.VaultStoredPath, StringComparison.OrdinalIgnoreCase);
+                });
                 string manifestPath;
                 FinalizeVaultManifestAtomically(batchVaultDir, manifest, out manifestPath);
                 result.VaultManifestPath = manifestPath;
                 LoadVaultBatchHistory(report.Scope, report.ScopeRoot, report);
+            }
+            else if (payloadDirCreated && Directory.Exists(batchVaultDir))
+            {
+                try { Directory.Delete(batchVaultDir, true); } catch { }
+            }
+
+            if (onProgress != null && totalPlannedFiles > 0)
+            {
+                try { onProgress(totalPlannedFiles, totalPlannedFiles, result.ReclaimedPhysicalBytes, ""); }
+                catch { }
             }
 
             result.BatchId = batchId;
@@ -5411,83 +6905,151 @@ namespace SwiftClean
                 return 0;
 
             string actualBatchDir = Path.GetDirectoryName(manifestPath) ?? "";
+            int totalRecords = manifest.Files.Count;
+
+            // 预创建不重复的目标父目录并缓存面包屑清理目录，消除千次重复 Directory.Exists / File.Exists 系统调用
+            HashSet<string> uniqueParents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int p = 0; p < totalRecords; p++)
+            {
+                string orig = manifest.Files[p].OriginalPath;
+                if (string.IsNullOrEmpty(orig)) continue;
+                string parentDir = Path.GetDirectoryName(orig);
+                if (!string.IsNullOrEmpty(parentDir) && uniqueParents.Add(parentDir))
+                {
+                    try
+                    {
+                        if (!Directory.Exists(parentDir))
+                            Directory.CreateDirectory(parentDir);
+                    }
+                    catch { }
+                }
+            }
+
+            object syncRestore = new object();
+            object conflictLock = new object();
             List<VaultFileRecord> remainingFiles = new List<VaultFileRecord>();
             long remainingBytes = 0;
+            long restoredBytesAccum = 0;
+            int restoredCountAccum = 0;
 
-            int count = 0;
-            for (int i = 0; i < manifest.Files.Count; i++)
+            Action<int> restoreOne = delegate(int idx)
             {
-                VaultFileRecord rec = manifest.Files[i];
+                VaultFileRecord rec = manifest.Files[idx];
                 string srcVaultFile = rec.VaultStoredPath;
-                if ((string.IsNullOrEmpty(srcVaultFile) || !File.Exists(srcVaultFile)) && !string.IsNullOrEmpty(actualBatchDir))
+                uint srcAttrs;
+                long srcLen, srcTicks, srcPhys;
+                if ((string.IsNullOrEmpty(srcVaultFile) || !Win32Native.TryInspectCleanTarget(srcVaultFile, out srcAttrs, out srcLen, out srcTicks, out srcPhys)) &&
+                    !string.IsNullOrEmpty(actualBatchDir))
                 {
                     string fallback = Path.Combine(actualBatchDir, Path.Combine("payload", Path.GetFileName(srcVaultFile ?? "")));
-                    if (File.Exists(fallback))
+                    if (Win32Native.TryInspectCleanTarget(fallback, out srcAttrs, out srcLen, out srcTicks, out srcPhys))
                         srcVaultFile = fallback;
+                    else
+                        srcVaultFile = null;
                 }
 
-                if (string.IsNullOrEmpty(srcVaultFile) || !File.Exists(srcVaultFile))
+                if (string.IsNullOrEmpty(srcVaultFile))
                 {
                     // 载荷已不存在（先前已归位或清理），不计入剩余挂起项
-                    continue;
+                    return;
                 }
 
                 try
                 {
-                    string parent = Path.GetDirectoryName(rec.OriginalPath);
-                    if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
-                        Directory.CreateDirectory(parent);
-
                     string restoreDestPath = rec.OriginalPath;
-                    if (File.Exists(rec.OriginalPath))
+                    uint existAttrs;
+                    long existLen, existTicks, existPhys;
+                    if (Win32Native.TryInspectCleanTarget(rec.OriginalPath, out existAttrs, out existLen, out existTicks, out existPhys))
                     {
-                        FileInfo existingFi = new FileInfo(rec.OriginalPath);
-                        bool existingIsNewer = (rec.LastWriteTicksUtc > 0)
-                            ? (existingFi.LastWriteTimeUtc.Ticks > rec.LastWriteTicksUtc + TimeSpan.FromSeconds(2).Ticks)
-                            : true;
+                        lock (conflictLock)
+                        {
+                            if (Win32Native.TryInspectCleanTarget(rec.OriginalPath, out existAttrs, out existLen, out existTicks, out existPhys))
+                            {
+                                bool existingIsNewer = (rec.LastWriteTicksUtc > 0)
+                                    ? (existTicks > rec.LastWriteTicksUtc + TimeSpan.FromSeconds(2).Ticks)
+                                    : true;
 
-                        if (existingIsNewer)
-                        {
-                            // v7.9 P0 归位防覆写：原路径已产生更新版本同名文件，保留新文件不动，历史备份安全并存归位
-                            restoreDestPath = BuildConflictSafeRestorePath(rec.OriginalPath, manifest.BatchId);
-                        }
-                        else
-                        {
-                            File.SetAttributes(rec.OriginalPath, FileAttributes.Normal);
-                            File.Delete(rec.OriginalPath);
+                                if (existingIsNewer)
+                                {
+                                    // v7.9 P0 归位防覆写：原路径已产生更新版本同名文件，保留新文件不动，历史备份安全并存归位
+                                    restoreDestPath = BuildConflictSafeRestorePath(rec.OriginalPath, manifest.BatchId);
+                                }
+                                else if (!Win32Native.TryDeleteFileExclusiveAtomic(rec.OriginalPath, existAttrs))
+                                {
+                                    lock (syncRestore)
+                                    {
+                                        remainingFiles.Add(rec);
+                                        remainingBytes += rec.Bytes;
+                                    }
+                                    return;
+                                }
+                            }
                         }
                     }
 
-                    MoveFileAcrossVolumesSafe(srcVaultFile, restoreDestPath);
-                    if (rec.LastWriteTicksUtc > 0)
+                    bool sameVol = IsSameDriveVolume(srcVaultFile, restoreDestPath);
+                    if (Win32Native.TryRestoreFromVaultFast(srcVaultFile, restoreDestPath, sameVol, rec.LastWriteTicksUtc))
                     {
-                        File.SetLastWriteTimeUtc(restoreDestPath, new DateTime(rec.LastWriteTicksUtc, DateTimeKind.Utc));
+                        Interlocked.Add(ref restoredBytesAccum, rec.Bytes);
+                        Interlocked.Increment(ref restoredCountAccum);
                     }
-                    if (!string.IsNullOrEmpty(parent))
+                    else
                     {
-                        string capsuleNote = Path.Combine(parent, CAPSULE_BREADCRUMB_FILENAME);
-                        if (File.Exists(capsuleNote))
+                        lock (syncRestore)
                         {
-                            try { File.Delete(capsuleNote); } catch { }
+                            remainingFiles.Add(rec);
+                            remainingBytes += rec.Bytes;
                         }
                     }
-                    restoredBytes += rec.Bytes;
-                    count++;
                 }
                 catch
                 {
-                    remainingFiles.Add(rec);
-                    remainingBytes += rec.Bytes;
+                    lock (syncRestore)
+                    {
+                        remainingFiles.Add(rec);
+                        remainingBytes += rec.Bytes;
+                    }
                 }
+            };
+
+            if (totalRecords <= 4)
+            {
+                for (int i = 0; i < totalRecords; i++)
+                    restoreOne(i);
             }
+            else
+            {
+                ParallelOptions po = new ParallelOptions();
+                po.MaxDegreeOfParallelism = 4;
+                Parallel.For(0, totalRecords, po, restoreOne);
+            }
+
+            foreach (string parentDir in uniqueParents)
+            {
+                try
+                {
+                    string capsuleNote = Path.Combine(parentDir, CAPSULE_BREADCRUMB_FILENAME);
+                    if (File.Exists(capsuleNote))
+                        File.Delete(capsuleNote);
+                }
+                catch { }
+            }
+
+            restoredBytes = restoredBytesAccum;
 
             if (remainingFiles.Count == 0)
             {
-                // 全部归位成功：第一时间物理删除 manifest.json，确保即使资源管理器正打开该文件夹，列表也立即彻底消失
+                // 全部归位成功：第一时间物理删除 manifest.json 与摘要索引，确保即使资源管理器正打开该文件夹，列表也立即彻底消失
                 try
                 {
                     File.SetAttributes(manifestPath, FileAttributes.Normal);
                     File.Delete(manifestPath);
+                }
+                catch { }
+                try
+                {
+                    string metaFile = Path.Combine(actualBatchDir, VAULT_SUMMARY_META_FILENAME);
+                    if (File.Exists(metaFile)) File.Delete(metaFile);
                 }
                 catch { }
 
@@ -5506,17 +7068,18 @@ namespace SwiftClean
             }
             else
             {
-                // 若极个别目标路径正被运行软件独占锁定而未能覆盖，仅保留未归位子集，绝不丢失清单
+                // 若极个别目标路径正被运行软件独占锁定而未能覆盖，仅保留未归位子集并同步摘要索引，绝不丢失清单
                 try
                 {
                     manifest.Files = remainingFiles;
                     manifest.TotalMovedBytes = remainingBytes;
                     File.WriteAllText(manifestPath, serializer.Serialize(manifest), Encoding.UTF8);
+                    WriteVaultSummaryMeta(actualBatchDir, manifestPath, manifest);
                 }
                 catch { }
             }
 
-            return count;
+            return restoredCountAccum;
         }
 
         private static void MoveFileAcrossVolumesSafe(string sourcePath, string destPath)
@@ -7485,44 +9048,72 @@ namespace SwiftClean
             manifest.SourceSummary = "疑似卸载残留隔离: " + gd.DirectoryName;
 
             string[] allFiles = Directory.GetFiles(gd.FullPath, "*", SearchOption.AllDirectories);
-            for (int i = 0; i < allFiles.Length; i++)
+            object orphanSync = new object();
+            int orphanSeq = 0;
+            int orphanProcessed = 0;
+            int orphanBusy = 0;
+            long orphanBytes = 0;
+
+            using (BufferedVaultWalWriter walWriter = new BufferedVaultWalWriter(batchVaultDir))
             {
-                string fp = allFiles[i];
-                string l0Why;
-                if (SafetyAndRules.IsL0ForbiddenPath(fp, out l0Why))
-                    continue;
-                if (Win32Native.IsFileCurrentlyLocked(fp))
+                ParallelOptions po = new ParallelOptions();
+                po.MaxDegreeOfParallelism = 4;
+                Parallel.For(0, allFiles.Length, po, delegate(int idx)
                 {
-                    res.SkippedBusyFiles++;
-                    continue;
-                }
-                try
-                {
-                    FileInfo fi = new FileInfo(fp);
-                    long bytes = fi.Length;
-                    long ticks = fi.LastWriteTimeUtc.Ticks;
-                    string destPath = Path.Combine(payloadDir, string.Format("{0:D4}_{1}", manifest.Files.Count + 1, fi.Name));
+                    string fp = allFiles[idx];
+                    string l0Why;
+                    if (SafetyAndRules.IsL0ForbiddenPath(fp, out l0Why))
+                        return;
+
+                    uint attrs;
+                    long logicalB, ticks, physB;
+                    if (!Win32Native.TryInspectCleanTarget(fp, out attrs, out logicalB, out ticks, out physB))
+                        return;
+                    if (Win32Native.IsReparsePoint(attrs) || Win32Native.IsCloudPlaceholder(attrs))
+                        return;
+
+                    long effectiveBytes = physB > 0 ? physB : logicalB;
+                    int seq = Interlocked.Increment(ref orphanSeq);
+                    string destPath = Path.Combine(payloadDir, string.Format("{0:D6}_{1}", seq, Path.GetFileName(fp)));
 
                     VaultFileRecord rec = new VaultFileRecord();
                     rec.OriginalPath = fp;
                     rec.VaultStoredPath = destPath;
-                    rec.Bytes = bytes;
+                    rec.Bytes = effectiveBytes;
                     rec.LastWriteTicksUtc = ticks;
                     rec.Sha256 = "";
 
-                    AppendVaultWalEntry(batchVaultDir, rec);
-                    MoveFileAcrossVolumesSafe(fp, destPath);
+                    walWriter.WriteAhead(rec);
+                    string shaUnused;
+                    bool sameVol = IsSameDriveVolume(fp, destPath);
+                    if (Win32Native.TryTransferToVaultAtomic(fp, destPath, sameVol, attrs, ticks, false, out shaUnused))
+                    {
+                        lock (orphanSync)
+                        {
+                            manifest.Files.Add(rec);
+                            manifest.TotalMovedBytes += effectiveBytes;
+                        }
+                        Interlocked.Increment(ref orphanProcessed);
+                        Interlocked.Add(ref orphanBytes, effectiveBytes);
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref orphanBusy);
+                    }
+                });
+                walWriter.CheckpointHardware();
+            }
 
-                    manifest.Files.Add(rec);
-                    manifest.TotalMovedBytes += bytes;
-                    res.ProcessedFiles++;
-                    res.VaultedBytes += bytes;
-                    res.ReclaimedPhysicalBytes += bytes;
-                }
-                catch
+            res.ProcessedFiles = orphanProcessed;
+            res.SkippedBusyFiles = orphanBusy;
+            res.VaultedBytes = orphanBytes;
+            res.ReclaimedPhysicalBytes = orphanBytes;
+            if (manifest.Files.Count > 1)
+            {
+                manifest.Files.Sort(delegate(VaultFileRecord a, VaultFileRecord b)
                 {
-                    res.SkippedBusyFiles++;
-                }
+                    return string.Compare(a.VaultStoredPath, b.VaultStoredPath, StringComparison.OrdinalIgnoreCase);
+                });
             }
 
             if (manifest.Files.Count > 0)

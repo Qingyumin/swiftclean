@@ -5,8 +5,10 @@ using System.Globalization;
 using System.IO;
 using System.Management;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace SwiftClean
 {
@@ -261,6 +263,466 @@ namespace SwiftClean
             {
                 return true;
             }
+        }
+
+        // ==================== v8.7.2 内核级单句柄零竞态清理与跨盘原子迁入原语 ====================
+        private const uint GENERIC_READ_ACCESS = 0x80000000;
+        private const uint GENERIC_WRITE_ACCESS = 0x40000000;
+        private const uint DELETE_ACCESS = 0x00010000;
+        private const uint FILE_WRITE_ATTRIBUTES_ACCESS = 0x00000100;
+        private const uint OPEN_EXISTING_DISP = 3;
+        private const uint CREATE_ALWAYS_DISP = 2;
+        private const uint FILE_ATTRIBUTE_NORMAL_VAL = 0x00000080;
+        private const uint FILE_FLAG_SEQUENTIAL_SCAN_VAL = 0x08000000;
+        private const uint FILE_FLAG_OPEN_REPARSE_POINT_VAL = 0x00200000;
+        private const uint MOVEFILE_REPLACE_EXISTING_FLAG = 0x00000001;
+        private const uint MOVEFILE_WRITE_THROUGH_FLAG = 0x00000008;
+        private const int FileDispositionInfoClass = 4;
+        private const long FILETIME_TO_TICKS_OFFSET = 504911232000000000L;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WIN32_FILE_ATTRIBUTE_DATA_FAST
+        {
+            public uint dwFileAttributes;
+            public uint ftCreationTimeLow;
+            public uint ftCreationTimeHigh;
+            public uint ftLastAccessTimeLow;
+            public uint ftLastAccessTimeHigh;
+            public uint ftLastWriteTimeLow;
+            public uint ftLastWriteTimeHigh;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILE_DISPOSITION_INFO_NATIVE
+        {
+            [MarshalAs(UnmanagedType.U1)]
+            public bool DeleteFile;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILETIME_NATIVE
+        {
+            public uint dwLowDateTime;
+            public uint dwHighDateTime;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool GetFileAttributesExW(
+            string lpFileName,
+            int fInfoLevelId,
+            out WIN32_FILE_ATTRIBUTE_DATA_FAST lpFileInformation);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetFileAttributesW(string lpFileName, uint dwFileAttributes);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool DeleteFileW(string lpFileName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFileInformationByHandle(
+            IntPtr hFile,
+            int FileInformationClass,
+            ref FILE_DISPOSITION_INFO_NATIVE lpFileInformation,
+            uint dwBufferSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFileTime(
+            IntPtr hFile,
+            IntPtr lpCreationTime,
+            IntPtr lpLastAccessTime,
+            ref FILETIME_NATIVE lpLastWriteTime);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ReadFile(
+            IntPtr hFile,
+            byte[] lpBuffer,
+            uint nNumberOfBytesToRead,
+            out uint lpNumberOfBytesRead,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool WriteFile(
+            IntPtr hFile,
+            byte[] lpBuffer,
+            uint nNumberOfBytesToWrite,
+            out uint lpNumberOfBytesWritten,
+            IntPtr lpOverlapped);
+
+        [ThreadStatic]
+        private static byte[] _tlsTransferBuffer;
+
+        private static string NormalizeWin32LongPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return path;
+            if (path.Length >= 248 && !path.StartsWith(@"\\?\", StringComparison.Ordinal))
+            {
+                if (path.StartsWith(@"\\", StringComparison.Ordinal))
+                    return @"\\?\UNC\" + path.Substring(2);
+                return @"\\?\" + path;
+            }
+            return path;
+        }
+
+        /// <summary>
+        /// 单次系统调用读取待清理文件全量元数据与真实 NTFS 物理簇字节（零 FileInfo 堆分配，合并存在性/属性/软链/云占位符探测）
+        /// </summary>
+        public static bool TryInspectCleanTarget(
+            string filePath,
+            out uint attrs,
+            out long logicalBytes,
+            out long lastWriteTicksUtc,
+            out long physicalClusterBytes)
+        {
+            attrs = INVALID_FILE_ATTRIBUTES;
+            logicalBytes = 0;
+            lastWriteTicksUtc = 0;
+            physicalClusterBytes = 0;
+            if (string.IsNullOrEmpty(filePath)) return false;
+
+            string lp = NormalizeWin32LongPath(filePath);
+            WIN32_FILE_ATTRIBUTE_DATA_FAST data;
+            if (!GetFileAttributesExW(lp, 0, out data))
+                return false;
+
+            attrs = data.dwFileAttributes;
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                return false;
+
+            logicalBytes = ((long)data.nFileSizeHigh << 32) | (long)data.nFileSizeLow;
+            long ftWrite = ((long)data.ftLastWriteTimeHigh << 32) | (long)data.ftLastWriteTimeLow;
+            if (ftWrite > 0)
+            {
+                long ticks = ftWrite + FILETIME_TO_TICKS_OFFSET;
+                if (ticks > 0 && ticks < DateTime.MaxValue.Ticks)
+                    lastWriteTicksUtc = ticks;
+            }
+
+            physicalClusterBytes = logicalBytes > 0 ? GetPhysicalClusterSize(lp, logicalBytes) : 0;
+            return true;
+        }
+
+        /// <summary>
+        /// L4 原子独占句柄物理删除：
+        /// 1) dwShareMode = 0 强制要求当前系统 0 活跃句柄（哪怕对方以 FILE_SHARE_DELETE 打开也一律保护跳过）
+        /// 2) FILE_FLAG_OPEN_REPARSE_POINT 绝不穿透软链目标
+        /// 3) 物理校验源文件确已从 NTFS 目录项摘除后才返回 true，杜绝虚假空间记账
+        /// </summary>
+        public static bool TryDeleteFileExclusiveAtomic(string filePath, uint knownAttrs)
+        {
+            if (string.IsNullOrEmpty(filePath)) return false;
+            string lp = NormalizeWin32LongPath(filePath);
+            bool clearedReadOnly = false;
+
+            if ((knownAttrs & FILE_ATTRIBUTE_READONLY) != 0)
+            {
+                IntPtr hProbe = CreateFileW(
+                    lp,
+                    GENERIC_READ_ACCESS,
+                    0, // FILE_SHARE_NONE
+                    IntPtr.Zero,
+                    OPEN_EXISTING_DISP,
+                    FILE_FLAG_OPEN_REPARSE_POINT_VAL,
+                    IntPtr.Zero);
+                if (hProbe == IntPtr.Zero || hProbe == new IntPtr(-1))
+                    return false;
+                CloseHandle(hProbe);
+                if (SetFileAttributesW(lp, FILE_ATTRIBUTE_NORMAL_VAL))
+                    clearedReadOnly = true;
+            }
+
+            IntPtr hDel = CreateFileW(
+                lp,
+                DELETE_ACCESS,
+                0, // FILE_SHARE_NONE: 任何进程持有读/写/删句柄均立即拒绝
+                IntPtr.Zero,
+                OPEN_EXISTING_DISP,
+                FILE_FLAG_OPEN_REPARSE_POINT_VAL,
+                IntPtr.Zero);
+
+            if (hDel == IntPtr.Zero || hDel == new IntPtr(-1))
+            {
+                if (clearedReadOnly)
+                    SetFileAttributesW(lp, knownAttrs);
+                return false;
+            }
+
+            bool dispOk = false;
+            try
+            {
+                FILE_DISPOSITION_INFO_NATIVE disp = new FILE_DISPOSITION_INFO_NATIVE();
+                disp.DeleteFile = true;
+                dispOk = SetFileInformationByHandle(hDel, FileDispositionInfoClass, ref disp, 1);
+            }
+            finally
+            {
+                CloseHandle(hDel);
+            }
+
+            if (!dispOk || GetFileAttributesW(lp) != INVALID_FILE_ATTRIBUTES)
+            {
+                DeleteFileW(lp);
+            }
+
+            bool physicallyGone = (GetFileAttributesW(lp) == INVALID_FILE_ATTRIBUTES);
+            if (!physicallyGone && clearedReadOnly)
+            {
+                SetFileAttributesW(lp, knownAttrs);
+            }
+            return physicallyGone;
+        }
+
+        /// <summary>
+        /// 零 TOCTOU 竞态窗口原子迁入后悔仓（支持同卷瞬移与跨卷 .part 临时态原子提交）：
+        /// - 全程持有源文件 GENERIC_READ | DELETE + dwShareMode=0 独占锁，既防并发进程中途抢锁，又省去二次打开句柄与 Thread.Sleep 卡顿；
+        /// - 跨卷先写 .part 再原子重命名为正式载荷，最后在独占句柄内原位摘除源文件；
+        /// - 若源文件因任何内核过滤驱动未能物理摘除，立即回滚删除目标盘副本并返回 false，确保 100% 真实瘦身、零孤儿副本、零虚报。
+        /// </summary>
+        public static bool TryTransferToVaultAtomic(
+            string sourcePath,
+            string destPath,
+            bool sameVolume,
+            uint knownAttrs,
+            long lastWriteTicksUtc,
+            bool computeSha256,
+            out string sha256Hex)
+        {
+            sha256Hex = "";
+            if (string.IsNullOrEmpty(sourcePath) || string.IsNullOrEmpty(destPath))
+                return false;
+
+            string lpSrc = NormalizeWin32LongPath(sourcePath);
+            string lpDst = NormalizeWin32LongPath(destPath);
+            bool clearedReadOnly = false;
+
+            if ((knownAttrs & FILE_ATTRIBUTE_READONLY) != 0)
+            {
+                IntPtr hProbe = CreateFileW(
+                    lpSrc,
+                    GENERIC_READ_ACCESS,
+                    0,
+                    IntPtr.Zero,
+                    OPEN_EXISTING_DISP,
+                    FILE_FLAG_OPEN_REPARSE_POINT_VAL,
+                    IntPtr.Zero);
+                if (hProbe == IntPtr.Zero || hProbe == new IntPtr(-1))
+                    return false;
+                CloseHandle(hProbe);
+                if (SetFileAttributesW(lpSrc, FILE_ATTRIBUTE_NORMAL_VAL))
+                    clearedReadOnly = true;
+            }
+
+            if (sameVolume && !computeSha256)
+            {
+                // 同卷极速路径：先做一次 0 共享 + DELETE 权限原子探针，随后直接元数据指针重命名（0 字节拷贝）
+                IntPtr hCheck = CreateFileW(
+                    lpSrc,
+                    GENERIC_READ_ACCESS | DELETE_ACCESS,
+                    0,
+                    IntPtr.Zero,
+                    OPEN_EXISTING_DISP,
+                    FILE_FLAG_OPEN_REPARSE_POINT_VAL,
+                    IntPtr.Zero);
+                if (hCheck == IntPtr.Zero || hCheck == new IntPtr(-1))
+                {
+                    if (clearedReadOnly) SetFileAttributesW(lpSrc, knownAttrs);
+                    return false;
+                }
+                CloseHandle(hCheck);
+
+                if (MoveFileExW(lpSrc, lpDst, MOVEFILE_REPLACE_EXISTING_FLAG))
+                {
+                    if (GetFileAttributesW(lpSrc) == INVALID_FILE_ATTRIBUTES)
+                        return true;
+                }
+                // 若同卷重命名因特殊挂载点失败，平滑降级走下方跨卷流式原子通道
+            }
+
+            IntPtr hSrc = CreateFileW(
+                lpSrc,
+                GENERIC_READ_ACCESS | DELETE_ACCESS,
+                0, // FILE_SHARE_NONE: 全程独占锁定直至物理摘除完成
+                IntPtr.Zero,
+                OPEN_EXISTING_DISP,
+                FILE_FLAG_SEQUENTIAL_SCAN_VAL | FILE_FLAG_OPEN_REPARSE_POINT_VAL,
+                IntPtr.Zero);
+
+            if (hSrc == IntPtr.Zero || hSrc == new IntPtr(-1))
+            {
+                if (clearedReadOnly) SetFileAttributesW(lpSrc, knownAttrs);
+                return false;
+            }
+
+            string lpDstPart = lpDst + ".part";
+            IntPtr hDstPart = IntPtr.Zero;
+            bool dstCommitted = false;
+            bool dispMarked = false;
+
+            try
+            {
+                byte[] buf = _tlsTransferBuffer;
+                if (buf == null || buf.Length < 131072)
+                {
+                    buf = new byte[131072];
+                    _tlsTransferBuffer = buf;
+                }
+
+                hDstPart = CreateFileW(
+                    lpDstPart,
+                    GENERIC_WRITE_ACCESS | FILE_WRITE_ATTRIBUTES_ACCESS,
+                    0,
+                    IntPtr.Zero,
+                    CREATE_ALWAYS_DISP,
+                    FILE_FLAG_SEQUENTIAL_SCAN_VAL,
+                    IntPtr.Zero);
+                if (hDstPart == IntPtr.Zero || hDstPart == new IntPtr(-1))
+                    return false;
+
+                SHA256 sha = computeSha256 ? SHA256.Create() : null;
+                try
+                {
+                    while (true)
+                    {
+                        uint bytesRead;
+                        if (!ReadFile(hSrc, buf, (uint)buf.Length, out bytesRead, IntPtr.Zero))
+                            return false;
+                        if (bytesRead == 0)
+                            break;
+
+                        if (sha != null)
+                            sha.TransformBlock(buf, 0, (int)bytesRead, null, 0);
+
+                        uint bytesWritten;
+                        if (!WriteFile(hDstPart, buf, bytesRead, out bytesWritten, IntPtr.Zero) || bytesWritten != bytesRead)
+                            return false;
+                    }
+
+                    if (sha != null)
+                    {
+                        sha.TransformFinalBlock(buf, 0, 0);
+                        byte[] hash = sha.Hash;
+                        StringBuilder sbHex = new StringBuilder(hash.Length * 2);
+                        for (int b = 0; b < hash.Length; b++)
+                            sbHex.Append(hash[b].ToString("x2"));
+                        sha256Hex = sbHex.ToString();
+                    }
+                }
+                finally
+                {
+                    if (sha != null) sha.Dispose();
+                }
+
+                if (lastWriteTicksUtc > FILETIME_TO_TICKS_OFFSET)
+                {
+                    long ft = lastWriteTicksUtc - FILETIME_TO_TICKS_OFFSET;
+                    FILETIME_NATIVE ftNative = new FILETIME_NATIVE();
+                    ftNative.dwLowDateTime = (uint)(ft & 0xFFFFFFFFL);
+                    ftNative.dwHighDateTime = (uint)((ft >> 32) & 0xFFFFFFFFL);
+                    SetFileTime(hDstPart, IntPtr.Zero, IntPtr.Zero, ref ftNative);
+                }
+
+                CloseHandle(hDstPart);
+                hDstPart = IntPtr.Zero;
+
+                // 目标盘 .part 完整落盘关闭后原子重命名为正式载荷文件，杜绝断电半截损坏文件入仓
+                if (!MoveFileExW(lpDstPart, lpDst, MOVEFILE_REPLACE_EXISTING_FLAG))
+                {
+                    DeleteFileW(lpDstPart);
+                    return false;
+                }
+                dstCommitted = true;
+
+                // 趁源文件独占句柄 hSrc 仍握在手中，原位打上内核删除标记，CloseHandle(hSrc) 瞬间由 NTFS 原子摘除
+                FILE_DISPOSITION_INFO_NATIVE disp = new FILE_DISPOSITION_INFO_NATIVE();
+                disp.DeleteFile = true;
+                dispMarked = SetFileInformationByHandle(hSrc, FileDispositionInfoClass, ref disp, 1);
+
+                CloseHandle(hSrc);
+                hSrc = IntPtr.Zero;
+
+                if (!dispMarked || GetFileAttributesW(lpSrc) != INVALID_FILE_ATTRIBUTES)
+                {
+                    DeleteFileW(lpSrc);
+                }
+
+                bool srcPhysicallyRemoved = (GetFileAttributesW(lpSrc) == INVALID_FILE_ATTRIBUTES);
+                if (!srcPhysicallyRemoved)
+                {
+                    // 严守底线：若源文件未能真正从 C: 盘删除，立即回滚清除目标盘副本，绝不产生孤儿副本或虚报清理空间！
+                    if (dstCommitted)
+                        DeleteFileW(lpDst);
+                    if (clearedReadOnly)
+                        SetFileAttributesW(lpSrc, knownAttrs);
+                    return false;
+                }
+
+                return true;
+            }
+            catch
+            {
+                if (hDstPart != IntPtr.Zero && hDstPart != new IntPtr(-1))
+                {
+                    CloseHandle(hDstPart);
+                    hDstPart = IntPtr.Zero;
+                }
+                DeleteFileW(lpDstPart);
+                if (dstCommitted && GetFileAttributesW(lpSrc) != INVALID_FILE_ATTRIBUTES)
+                {
+                    DeleteFileW(lpDst);
+                }
+                if (clearedReadOnly && GetFileAttributesW(lpSrc) != INVALID_FILE_ATTRIBUTES)
+                {
+                    SetFileAttributesW(lpSrc, knownAttrs);
+                }
+                return false;
+            }
+            finally
+            {
+                if (hDstPart != IntPtr.Zero && hDstPart != new IntPtr(-1))
+                {
+                    CloseHandle(hDstPart);
+                    DeleteFileW(lpDstPart);
+                }
+                if (hSrc != IntPtr.Zero && hSrc != new IntPtr(-1))
+                {
+                    CloseHandle(hSrc);
+                    if (!dstCommitted && clearedReadOnly && GetFileAttributesW(lpSrc) != INVALID_FILE_ATTRIBUTES)
+                    {
+                        SetFileAttributesW(lpSrc, knownAttrs);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// 后悔仓原路归位高速原子搬移（同卷直接 MoveFileExW 零拷贝且保留时间戳，跨卷单句柄写入 + 句柄内原位恢复时间戳）
+        /// </summary>
+        public static bool TryRestoreFromVaultFast(string vaultFilePath, string restoreDestPath, bool sameVolume, long lastWriteTicksUtc)
+        {
+            if (string.IsNullOrEmpty(vaultFilePath) || string.IsNullOrEmpty(restoreDestPath))
+                return false;
+
+            string lpSrc = NormalizeWin32LongPath(vaultFilePath);
+            string lpDst = NormalizeWin32LongPath(restoreDestPath);
+
+            uint srcAttrs = GetFileAttributesW(lpSrc);
+            if (srcAttrs == INVALID_FILE_ATTRIBUTES)
+                return false;
+            if ((srcAttrs & FILE_ATTRIBUTE_READONLY) != 0)
+                SetFileAttributesW(lpSrc, FILE_ATTRIBUTE_NORMAL_VAL);
+
+            if (sameVolume)
+            {
+                if (MoveFileExW(lpSrc, lpDst, MOVEFILE_REPLACE_EXISTING_FLAG))
+                    return true;
+            }
+
+            string shaDummy;
+            return TryTransferToVaultAtomic(vaultFilePath, restoreDestPath, false, FILE_ATTRIBUTE_NORMAL_VAL, lastWriteTicksUtc, false, out shaDummy);
         }
 
         public static bool MoveFileToRecycleBin(string path)
@@ -938,8 +1400,10 @@ namespace SwiftClean
             catch { }
         }
 
-        // ==================== P1-1: NTFS USN/$MFT 探测 + FindFirstFileExW (LARGE_FETCH) 极速目录体积与 7 日热写入扫描 ====================
+        // ==================== P1-1 / P1-2: NTFS USN/$MFT 秒级内核枚举引擎 + FindFirstFileExW 无感回退双轨 ====================
         private const uint FSCTL_QUERY_USN_JOURNAL = 0x000900F4;
+        private const uint FSCTL_ENUM_USN_DATA = 0x000900B3;
+        private const ulong NTFS_FRN_SEGMENT_MASK = 0x0000FFFFFFFFFFFFUL;
         private const int FindExInfoBasic = 1;
         private const int FindExSearchNameMatch = 0;
         private const int FIND_FIRST_EX_LARGE_FETCH = 2;
@@ -954,6 +1418,14 @@ namespace SwiftClean
             public long MaxUsn;
             public ulong MaximumSize;
             public ulong AllocationDelta;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MFT_ENUM_DATA_V0
+        {
+            public ulong StartFileReferenceNumber;
+            public long LowUsn;
+            public long HighUsn;
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -983,6 +1455,17 @@ namespace SwiftClean
             IntPtr lpInBuffer,
             int nInBufferSize,
             out USN_JOURNAL_DATA_V0 lpOutBuffer,
+            int nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(
+            IntPtr hDevice,
+            uint dwIoControlCode,
+            ref MFT_ENUM_DATA_V0 lpInBuffer,
+            int nInBufferSize,
+            IntPtr lpOutBuffer,
             int nOutBufferSize,
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
@@ -1034,6 +1517,365 @@ namespace SwiftClean
             }
             finally
             {
+                CloseHandle(hVol);
+            }
+        }
+
+        public struct UsnMftDirNode
+        {
+            public ulong FrnIndex;
+            public ulong ParentFrnIndex;
+            public string Name;
+            public bool IsReparse;
+        }
+
+        public sealed class UsnVolumeTopology
+        {
+            public string VolumeRoot { get; set; }
+            public int TotalMftDirectories { get; set; }
+            public int TotalMftFiles { get; set; }
+            public int SkippedReparseDirectories { get; set; }
+            public long ElapsedMs { get; set; }
+            public List<string> MaterializedDirectories { get; set; }
+            public Dictionary<string, int> DirectFileCounts { get; set; }
+
+            public UsnVolumeTopology()
+            {
+                VolumeRoot = "";
+                MaterializedDirectories = new List<string>();
+                DirectFileCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
+        /// <summary>
+        /// P1-2: 解析单帧 FSCTL_ENUM_USN_DATA 二进制缓冲区（兼容 USN_RECORD_V2 与 V3），
+        /// 提取 48 位 MFT Segment 索引拓扑并统计每个父目录直属文件数，原生过滤 Reparse 软链重解析点。
+        /// </summary>
+        public static int ParseUsnEnumBufferChunk(
+            byte[] buffer,
+            int bytesReturned,
+            Dictionary<ulong, UsnMftDirNode> dirTable,
+            Dictionary<ulong, int> directFileCountByParentFrn,
+            ref int totalFiles,
+            ref int skippedReparseDirs,
+            out ulong nextStartFrn)
+        {
+            nextStartFrn = 0UL;
+            if (buffer == null || bytesReturned < 8 || buffer.Length < bytesReturned)
+                return 0;
+
+            nextStartFrn = BitConverter.ToUInt64(buffer, 0);
+            int offset = 8;
+            int parsedRecords = 0;
+
+            while (offset + 60 <= bytesReturned)
+            {
+                uint recLen = BitConverter.ToUInt32(buffer, offset);
+                if (recLen < 60u || offset + (int)recLen > bytesReturned)
+                    break;
+
+                ushort majorVer = BitConverter.ToUInt16(buffer, offset + 4);
+                ulong frnIndex = 0UL;
+                ulong parentFrnIndex = 0UL;
+                uint fileAttrs = 0u;
+                ushort nameLenBytes = 0;
+                ushort nameOffset = 0;
+
+                if (majorVer == 2)
+                {
+                    frnIndex = BitConverter.ToUInt64(buffer, offset + 8) & NTFS_FRN_SEGMENT_MASK;
+                    parentFrnIndex = BitConverter.ToUInt64(buffer, offset + 16) & NTFS_FRN_SEGMENT_MASK;
+                    fileAttrs = BitConverter.ToUInt32(buffer, offset + 52);
+                    nameLenBytes = BitConverter.ToUInt16(buffer, offset + 56);
+                    nameOffset = BitConverter.ToUInt16(buffer, offset + 58);
+                }
+                else if (majorVer == 3 && recLen >= 76u)
+                {
+                    frnIndex = BitConverter.ToUInt64(buffer, offset + 8) & NTFS_FRN_SEGMENT_MASK;
+                    parentFrnIndex = BitConverter.ToUInt64(buffer, offset + 24) & NTFS_FRN_SEGMENT_MASK;
+                    fileAttrs = BitConverter.ToUInt32(buffer, offset + 68);
+                    nameLenBytes = BitConverter.ToUInt16(buffer, offset + 72);
+                    nameOffset = BitConverter.ToUInt16(buffer, offset + 74);
+                }
+                else
+                {
+                    offset += (int)recLen;
+                    continue;
+                }
+
+                if (nameLenBytes > 0 && (int)nameOffset + (int)nameLenBytes <= (int)recLen)
+                {
+                    bool isDir = (fileAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    bool isReparse = (fileAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+                    if (isDir)
+                    {
+                        string name = Encoding.Unicode.GetString(buffer, offset + nameOffset, nameLenBytes);
+                        if (name != "." && name != "..")
+                        {
+                            if (isReparse)
+                                skippedReparseDirs++;
+
+                            UsnMftDirNode node = new UsnMftDirNode();
+                            node.FrnIndex = frnIndex;
+                            node.ParentFrnIndex = parentFrnIndex;
+                            node.Name = name;
+                            node.IsReparse = isReparse;
+                            dirTable[frnIndex] = node;
+                        }
+                    }
+                    else if (!isReparse)
+                    {
+                        totalFiles++;
+                        int curCnt;
+                        if (directFileCountByParentFrn.TryGetValue(parentFrnIndex, out curCnt))
+                            directFileCountByParentFrn[parentFrnIndex] = curCnt + 1;
+                        else
+                            directFileCountByParentFrn[parentFrnIndex] = 1;
+                    }
+                }
+
+                parsedRecords++;
+                offset += (int)recLen;
+            }
+
+            return parsedRecords;
+        }
+
+        public static UsnVolumeTopology ReconstructUsnTopologyFromNodes(
+            string volumeRoot,
+            ulong rootFrnIndex,
+            Dictionary<ulong, UsnMftDirNode> dirTable,
+            Dictionary<ulong, int> directFileCountByParentFrn,
+            int totalFiles,
+            int skippedReparseDirs,
+            int maxDepthToMaterialize)
+        {
+            UsnVolumeTopology topo = new UsnVolumeTopology();
+            string cleanRoot = (volumeRoot ?? "C:\\").TrimEnd('\\') + "\\";
+            topo.VolumeRoot = cleanRoot;
+            topo.TotalMftFiles = totalFiles;
+            topo.SkippedReparseDirectories = skippedReparseDirs;
+
+            if (dirTable == null || dirTable.Count == 0)
+                return topo;
+
+            Dictionary<ulong, string> pathMemo = new Dictionary<ulong, string>(Math.Min(dirTable.Count + 16, 131072));
+            Dictionary<ulong, int> depthMemo = new Dictionary<ulong, int>(Math.Min(dirTable.Count + 16, 131072));
+            pathMemo[rootFrnIndex] = cleanRoot.TrimEnd('\\');
+            depthMemo[rootFrnIndex] = 0;
+
+            int validDirCount = 0;
+            ulong[] chainBuf = new ulong[64];
+
+            foreach (KeyValuePair<ulong, UsnMftDirNode> kv in dirTable)
+            {
+                UsnMftDirNode leaf = kv.Value;
+                if (leaf.IsReparse) continue;
+
+                ulong cur = leaf.FrnIndex;
+                int chainLen = 0;
+                bool blockedOrOrphan = false;
+                string anchorPath = null;
+                int anchorDepth = 0;
+
+                while (true)
+                {
+                    if (pathMemo.TryGetValue(cur, out anchorPath))
+                    {
+                        if (anchorPath == null)
+                            blockedOrOrphan = true;
+                        else
+                            depthMemo.TryGetValue(cur, out anchorDepth);
+                        break;
+                    }
+
+                    if (chainLen >= chainBuf.Length)
+                    {
+                        blockedOrOrphan = true;
+                        break;
+                    }
+
+                    UsnMftDirNode stepNode;
+                    if (!dirTable.TryGetValue(cur, out stepNode))
+                    {
+                        blockedOrOrphan = true;
+                        break;
+                    }
+
+                    if (stepNode.IsReparse ||
+                        string.Equals(stepNode.Name, "$Recycle.Bin", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(stepNode.Name, "System Volume Information", StringComparison.OrdinalIgnoreCase) ||
+                        stepNode.ParentFrnIndex == cur)
+                    {
+                        pathMemo[cur] = null;
+                        blockedOrOrphan = true;
+                        break;
+                    }
+
+                    chainBuf[chainLen++] = cur;
+                    cur = stepNode.ParentFrnIndex;
+                }
+
+                if (blockedOrOrphan)
+                {
+                    for (int k = 0; k < chainLen; k++)
+                        pathMemo[chainBuf[k]] = null;
+                    continue;
+                }
+
+                string runningPath = anchorPath;
+                int runningDepth = anchorDepth;
+                for (int k = chainLen - 1; k >= 0; k--)
+                {
+                    ulong cid = chainBuf[k];
+                    UsnMftDirNode cnode = dirTable[cid];
+                    runningPath = runningPath + "\\" + cnode.Name;
+                    runningDepth++;
+                    pathMemo[cid] = runningPath;
+                    depthMemo[cid] = runningDepth;
+                }
+
+                validDirCount++;
+                if (runningDepth >= 1 && runningDepth <= maxDepthToMaterialize)
+                {
+                    topo.MaterializedDirectories.Add(runningPath);
+                    int directCnt;
+                    if (directFileCountByParentFrn != null && directFileCountByParentFrn.TryGetValue(leaf.FrnIndex, out directCnt))
+                    {
+                        topo.DirectFileCounts[runningPath] = directCnt;
+                    }
+                }
+            }
+
+            topo.TotalMftDirectories = validDirCount;
+            return topo;
+        }
+
+        /// <summary>
+        /// P1-2: 管理员权限下通过 FSCTL_ENUM_USN_DATA 秒级直读 NTFS $MFT 目录树与文件总数；
+        /// 非管理员或非 NTFS 卷 100% 零报错返回 false，由上层自动无感回退至 FindFirstFileExW 多核流。
+        /// </summary>
+        public static bool TryEnumerateVolumeUsnTopology(
+            string driveLetter,
+            int maxDepthToMaterialize,
+            out UsnVolumeTopology topology)
+        {
+            topology = null;
+            if (string.IsNullOrEmpty(driveLetter)) return false;
+
+            Stopwatch sw = Stopwatch.StartNew();
+            string letter = driveLetter.Substring(0, 1).ToUpperInvariant();
+            string volPath = @"\\.\" + letter + ":";
+            string rootDir = letter + @":\";
+
+            IntPtr hVol = CreateFileW(volPath, 0x80000000u, 0x01u | 0x02u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);
+            if (hVol == IntPtr.Zero || hVol == new IntPtr(-1))
+                return false;
+
+            IntPtr pOutBuf = IntPtr.Zero;
+            try
+            {
+                USN_JOURNAL_DATA_V0 jData;
+                uint retBytes;
+                if (!DeviceIoControl(hVol, FSCTL_QUERY_USN_JOURNAL, IntPtr.Zero, 0, out jData, Marshal.SizeOf(typeof(USN_JOURNAL_DATA_V0)), out retBytes, IntPtr.Zero))
+                    return false;
+
+                ulong rootFrnIndex = 5UL; // NTFS MFT Record #5 is "." root directory
+                IntPtr hRoot = CreateFileW(rootDir, 0u, 0x01u | 0x02u | 0x04u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);
+                if (hRoot != IntPtr.Zero && hRoot != new IntPtr(-1))
+                {
+                    try
+                    {
+                        BY_HANDLE_FILE_INFORMATION rootInfo;
+                        if (GetFileInformationByHandle(hRoot, out rootInfo))
+                        {
+                            ulong actualFrn = (((ulong)rootInfo.FileIndexHigh << 32) | rootInfo.FileIndexLow) & NTFS_FRN_SEGMENT_MASK;
+                            if (actualFrn != 0UL)
+                                rootFrnIndex = actualFrn;
+                        }
+                    }
+                    finally
+                    {
+                        CloseHandle(hRoot);
+                    }
+                }
+
+                const int CHUNK_SIZE = 65536;
+                pOutBuf = Marshal.AllocHGlobal(CHUNK_SIZE);
+                byte[] managedChunk = new byte[CHUNK_SIZE];
+
+                Dictionary<ulong, UsnMftDirNode> dirTable = new Dictionary<ulong, UsnMftDirNode>(65536);
+                Dictionary<ulong, int> directFileCounts = new Dictionary<ulong, int>(65536);
+                int totalFiles = 0;
+                int skippedReparse = 0;
+
+                MFT_ENUM_DATA_V0 med = new MFT_ENUM_DATA_V0();
+                med.StartFileReferenceNumber = 0UL;
+                med.LowUsn = 0L;
+                med.HighUsn = jData.NextUsn > 0L ? jData.NextUsn : long.MaxValue;
+
+                int maxChunksSafety = 200000; // up to ~40M MFT records safety guard
+                int chunks = 0;
+                while (!ScanCancelRequested && chunks++ < maxChunksSafety)
+                {
+                    uint bytesReturned;
+                    bool ok = DeviceIoControl(
+                        hVol,
+                        FSCTL_ENUM_USN_DATA,
+                        ref med,
+                        Marshal.SizeOf(typeof(MFT_ENUM_DATA_V0)),
+                        pOutBuf,
+                        CHUNK_SIZE,
+                        out bytesReturned,
+                        IntPtr.Zero);
+
+                    if (!ok || bytesReturned <= 8u)
+                        break;
+
+                    int copyLen = (int)Math.Min((uint)CHUNK_SIZE, bytesReturned);
+                    Marshal.Copy(pOutBuf, managedChunk, 0, copyLen);
+
+                    ulong nextFrn;
+                    int recs = ParseUsnEnumBufferChunk(
+                        managedChunk,
+                        copyLen,
+                        dirTable,
+                        directFileCounts,
+                        ref totalFiles,
+                        ref skippedReparse,
+                        out nextFrn);
+
+                    if (recs <= 0 || nextFrn == med.StartFileReferenceNumber)
+                        break;
+
+                    med.StartFileReferenceNumber = nextFrn;
+                }
+
+                if (ScanCancelRequested || dirTable.Count == 0)
+                    return false;
+
+                topology = ReconstructUsnTopologyFromNodes(
+                    rootDir,
+                    rootFrnIndex,
+                    dirTable,
+                    directFileCounts,
+                    totalFiles,
+                    skippedReparse,
+                    maxDepthToMaterialize);
+                sw.Stop();
+                topology.ElapsedMs = sw.ElapsedMilliseconds;
+                return topology.TotalMftDirectories > 0;
+            }
+            catch
+            {
+                topology = null;
+                return false;
+            }
+            finally
+            {
+                if (pOutBuf != IntPtr.Zero)
+                    Marshal.FreeHGlobal(pOutBuf);
                 CloseHandle(hVol);
             }
         }
@@ -3158,6 +4000,324 @@ namespace SwiftClean
             }
             catch { }
             return false;
+        }
+
+        // =========================================================================
+        // P0-1: 同卷重复媒体/归档包 NTFS 原子硬链接合并引擎（字节级全量对账 + 零文件删除）
+        // =========================================================================
+
+        public static bool AreFilesExactByteEqualAndUnlockedTarget(string masterPath, string targetDupPath, out long logicalLength)
+        {
+            logicalLength = 0L;
+            try
+            {
+                // 目标重复件强制 FileShare.None 独占打开：只要被微信/QQ/播放器读取中立即安全跳过
+                using (FileStream fsDup = new FileStream(targetDupPath, FileMode.Open, FileAccess.Read, FileShare.None, 65536))
+                using (FileStream fsMaster = new FileStream(masterPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536))
+                {
+                    long lenM = fsMaster.Length;
+                    long lenD = fsDup.Length;
+                    if (lenM != lenD || lenD < 16384L)
+                        return false;
+
+                    byte[] bufM = new byte[65536];
+                    byte[] bufD = new byte[65536];
+                    long remaining = lenD;
+                    while (remaining > 0L)
+                    {
+                        int chunk = (int)Math.Min(65536L, remaining);
+                        int readM = ReadFullChunk(fsMaster, bufM, chunk);
+                        int readD = ReadFullChunk(fsDup, bufD, chunk);
+                        if (readM != chunk || readD != chunk)
+                            return false;
+                        for (int i = 0; i < chunk; i++)
+                        {
+                            if (bufM[i] != bufD[i])
+                                return false;
+                        }
+                        remaining -= chunk;
+                    }
+                    logicalLength = lenD;
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static int ReadFullChunk(Stream s, byte[] buf, int count)
+        {
+            int total = 0;
+            while (total < count)
+            {
+                int r = s.Read(buf, total, count - total);
+                if (r <= 0) break;
+                total += r;
+            }
+            return total;
+        }
+
+        /// <summary>
+        /// 将同卷完全一致的冗余副本 dupPath 原子硬链接至 masterPath：
+        /// 1. 核验同卷 VolumeSerialNumber 且当前 MFT FileIndex 不同（已硬链过的绝不二次虚报）
+        /// 2. 对 dupPath 施加 FileShare.None 独占核验 + 逐字节 100% 全量对账
+        /// 3. 先建临时硬链接 .sc_hl_*，再调用 MoveFileExW(MOVEFILE_REPLACE_EXISTING) 原子覆盖，断电/失败 0 损毁
+        /// </summary>
+        public static bool TryHardLinkDeduplicateAtomic(string masterPath, string dupPath, out long savedClusterBytes)
+        {
+            savedClusterBytes = 0L;
+            if (string.IsNullOrEmpty(masterPath) || string.IsNullOrEmpty(dupPath))
+                return false;
+            if (string.Equals(masterPath, dupPath, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            uint mAttrs = GetRawAttributes(masterPath);
+            uint dAttrs = GetRawAttributes(dupPath);
+            if (mAttrs == INVALID_FILE_ATTRIBUTES || dAttrs == INVALID_FILE_ATTRIBUTES)
+                return false;
+            if ((mAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0 || (dAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                return false;
+            if (IsReparsePoint(mAttrs) || IsReparsePoint(dAttrs) || IsCloudPlaceholder(mAttrs) || IsCloudPlaceholder(dAttrs))
+                return false;
+
+            string masterKey, dupKey;
+            uint masterLinks, dupLinksBefore;
+            if (!TryGetNtfsFileIdentity(masterPath, out masterKey, out masterLinks) ||
+                !TryGetNtfsFileIdentity(dupPath, out dupKey, out dupLinksBefore))
+            {
+                return false;
+            }
+
+            if (string.IsNullOrEmpty(masterKey) || string.IsNullOrEmpty(dupKey) || masterKey.Length < 9 || dupKey.Length < 9)
+                return false;
+            // 必须位于同一物理 NTFS 卷，且尚未共享同一 MFT FileIndex，且主文件硬链数留足安全余量 (<1000)
+            if (!string.Equals(masterKey.Substring(0, 8), dupKey.Substring(0, 8), StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (string.Equals(masterKey, dupKey, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (masterLinks >= 1000u)
+                return false;
+
+            long logicalLen;
+            if (!AreFilesExactByteEqualAndUnlockedTarget(masterPath, dupPath, out logicalLen))
+                return false;
+
+            long physBefore = GetPhysicalClusterSize(dupPath, logicalLen);
+            string tmpLink = dupPath + ".sc_hl_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+            string lpMaster = NormalizeWin32LongPath(masterPath);
+            string lpDup = NormalizeWin32LongPath(dupPath);
+            string lpTmp = NormalizeWin32LongPath(tmpLink);
+
+            bool clearedReadOnly = false;
+            try
+            {
+                if (!CreateHardLinkW(lpTmp, lpMaster, IntPtr.Zero))
+                    return false;
+
+                if ((dAttrs & FILE_ATTRIBUTE_READONLY) != 0)
+                {
+                    if (SetFileAttributesW(lpDup, 0x00000080u))
+                        clearedReadOnly = true;
+                }
+
+                if (!MoveFileExW(lpTmp, lpDup, 0x00000001u))
+                {
+                    if (clearedReadOnly) SetFileAttributesW(lpDup, dAttrs);
+                    DeleteFileW(lpTmp);
+                    return false;
+                }
+
+                string postKey;
+                uint postLinks;
+                if (!TryGetNtfsFileIdentity(dupPath, out postKey, out postLinks) ||
+                    !string.Equals(postKey, masterKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                // 仅当原副本原先独占 MFT 数据簇 (dupLinksBefore == 1) 时，替换它才真实释放物理簇
+                savedClusterBytes = (dupLinksBefore == 1u) ? physBefore : 0L;
+                return true;
+            }
+            catch
+            {
+                try { DeleteFileW(lpTmp); } catch { }
+                if (clearedReadOnly)
+                {
+                    try { SetFileAttributesW(lpDup, dAttrs); } catch { }
+                }
+                return false;
+            }
+        }
+
+        // =========================================================================
+        // P0-2: VSS 卷影副本存储 & Windows Search 膨胀索引库只读探针（零命令行区域依赖）
+        // =========================================================================
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool GetVolumeNameForVolumeMountPointW(
+            string lpszVolumeMountPoint,
+            StringBuilder lpszVolumeName,
+            uint cchBufferLength);
+
+        public static bool QueryVssShadowCopyStatus(
+            bool isSandbox,
+            string sandboxRoot,
+            out long usedShadowBytes,
+            out int totalShadowCount,
+            out List<string> removableOldShadowIds)
+        {
+            usedShadowBytes = 0L;
+            totalShadowCount = 0;
+            removableOldShadowIds = new List<string>();
+
+            if (isSandbox)
+            {
+                try
+                {
+                    string mockState = Path.Combine(sandboxRoot, "MockVssShadow\\vss_state.txt");
+                    if (!File.Exists(mockState)) return false;
+                    string[] lines = File.ReadAllLines(mockState, Encoding.UTF8);
+                    List<KeyValuePair<string, string>> entries = new List<KeyValuePair<string, string>>();
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string ln = (lines[i] ?? "").Trim();
+                        if (ln.StartsWith("USED_BYTES=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            long parsedUsed;
+                            if (long.TryParse(ln.Substring("USED_BYTES=".Length).Trim(), out parsedUsed))
+                                usedShadowBytes = parsedUsed;
+                        }
+                        else if (ln.StartsWith("SHADOW|", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string[] parts = ln.Split('|');
+                            if (parts.Length >= 3)
+                                entries.Add(new KeyValuePair<string, string>(parts[1].Trim(), parts[2].Trim()));
+                        }
+                    }
+                    entries.Sort(delegate(KeyValuePair<string, string> a, KeyValuePair<string, string> b)
+                    {
+                        return string.Compare(b.Value, a.Value, StringComparison.OrdinalIgnoreCase);
+                    });
+                    totalShadowCount = entries.Count;
+                    // 铁律：永远保留最新 1 个系统还原点兜底，仅回收第 2 个及更早的陈旧卷影副本
+                    for (int i = 1; i < entries.Count; i++)
+                    {
+                        if (IsSafeGuidToken(entries[i].Key))
+                            removableOldShadowIds.Add(entries[i].Key);
+                    }
+                    return totalShadowCount > 0 && usedShadowBytes > 0L;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            try
+            {
+                StringBuilder volGuidSb = new StringBuilder(128);
+                if (!GetVolumeNameForVolumeMountPointW("C:\\", volGuidSb, (uint)volGuidSb.Capacity))
+                    return false;
+                string cVolGuid = volGuidSb.ToString().Trim();
+                string cVolCore = cVolGuid.TrimEnd('\\');
+
+                using (ManagementObjectSearcher storageSearcher = new ManagementObjectSearcher("root\\cimv2", "SELECT Volume, UsedSpace FROM Win32_ShadowStorage"))
+                {
+                    foreach (ManagementObject mo in storageSearcher.Get())
+                    {
+                        using (mo)
+                        {
+                            string volRef = Convert.ToString(mo["Volume"] ?? "");
+                            if (volRef.IndexOf(cVolCore.Replace("\\", "\\\\"), StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                volRef.IndexOf(cVolCore.TrimStart('\\', '?').Trim('.'), StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                object uObj = mo["UsedSpace"];
+                                if (uObj != null)
+                                    usedShadowBytes += Convert.ToInt64(uObj, CultureInfo.InvariantCulture);
+                            }
+                        }
+                    }
+                }
+
+                List<KeyValuePair<string, string>> liveShadows = new List<KeyValuePair<string, string>>();
+                using (ManagementObjectSearcher copySearcher = new ManagementObjectSearcher("root\\cimv2", "SELECT ID, VolumeName, InstallDate FROM Win32_ShadowCopy"))
+                {
+                    foreach (ManagementObject mo in copySearcher.Get())
+                    {
+                        using (mo)
+                        {
+                            string vName = Convert.ToString(mo["VolumeName"] ?? "").Trim().TrimEnd('\\');
+                            if (!string.Equals(vName, cVolCore, StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            string id = Convert.ToString(mo["ID"] ?? "").Trim();
+                            string instDate = Convert.ToString(mo["InstallDate"] ?? "").Trim();
+                            if (IsSafeGuidToken(id))
+                                liveShadows.Add(new KeyValuePair<string, string>(id, instDate));
+                        }
+                    }
+                }
+
+                liveShadows.Sort(delegate(KeyValuePair<string, string> a, KeyValuePair<string, string> b)
+                {
+                    return string.Compare(b.Value, a.Value, StringComparison.OrdinalIgnoreCase);
+                });
+                totalShadowCount = liveShadows.Count;
+                for (int i = 1; i < liveShadows.Count; i++)
+                {
+                    removableOldShadowIds.Add(liveShadows[i].Key);
+                }
+                return totalShadowCount > 0 && usedShadowBytes > 0L;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool IsSafeGuidToken(string token)
+        {
+            if (string.IsNullOrEmpty(token) || token.Length < 36 || token.Length > 40)
+                return false;
+            Guid parsed;
+            return Guid.TryParse(token, out parsed);
+        }
+
+        public static bool QueryWindowsSearchIndexStatus(
+            bool isSandbox,
+            string sandboxRoot,
+            out string indexFilePath,
+            out long physicalBytes)
+        {
+            indexFilePath = "";
+            physicalBytes = 0L;
+            string[] candidates = isSandbox
+                ? new string[]
+                {
+                    Path.Combine(sandboxRoot, "ProgramData\\Microsoft\\Search\\Data\\Applications\\Windows\\Windows.edb"),
+                    Path.Combine(sandboxRoot, "ProgramData\\Microsoft\\Search\\Data\\Applications\\Windows\\Windows.db")
+                }
+                : new string[]
+                {
+                    "C:\\ProgramData\\Microsoft\\Search\\Data\\Applications\\Windows\\Windows.edb",
+                    "C:\\ProgramData\\Microsoft\\Search\\Data\\Applications\\Windows\\Windows.db"
+                };
+
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                uint attrs;
+                long logical, ticks, phys;
+                if (TryInspectCleanTarget(candidates[i], out attrs, out logical, out ticks, out phys) &&
+                    (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+                    phys > physicalBytes)
+                {
+                    indexFilePath = candidates[i];
+                    physicalBytes = phys;
+                }
+            }
+            return !string.IsNullOrEmpty(indexFilePath) && physicalBytes > 0L;
         }
     }
 }

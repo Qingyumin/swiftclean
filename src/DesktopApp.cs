@@ -1225,6 +1225,9 @@ namespace SwiftClean
         private bool _isScanningStagnant;
         private string _stagnantTestRoot;
         private string _stagnantTestWhitelistPath;
+        private readonly Stack<KeyValuePair<string, List<SpaceTreemapNode>>> _giantTreemapDrillStack = new Stack<KeyValuePair<string, List<SpaceTreemapNode>>>();
+        private readonly Stack<KeyValuePair<string, List<SpaceTreemapNode>>> _stagnantTreemapDrillStack = new Stack<KeyValuePair<string, List<SpaceTreemapNode>>>();
+        private SpaceTreemapVisualHost _lastRenderedTreemapHost;
         private bool _useSafeVaultMode = true;
         private bool _hasSecondaryVaultDrive = true;
         private bool _isExecutingClean;
@@ -4795,6 +4798,7 @@ namespace SwiftClean
                     _isScanningStagnant = false;
                     _stagnantReport = rep;
                     _stagnantDriveKey = rep.SelectedDriveKey;
+                    _stagnantTreemapDrillStack.Clear();
                     if (_scanOrbBtn != null)
                         _scanOrbBtn.SetScanning(false);
                     if (wasCancelled)
@@ -4812,9 +4816,193 @@ namespace SwiftClean
             _stagnantDriveKey = string.IsNullOrEmpty(driveKey) ? "ALL" : driveKey;
             _stagnantTestRoot = customTestRoot;
             _stagnantTestWhitelistPath = customWhitelistPath;
+            _stagnantTreemapDrillStack.Clear();
             _stagnantReport = DataDriveStagnantEngine.Scan(_stagnantDriveKey, customTestRoot, customWhitelistPath);
             _stagnantDriveKey = _stagnantReport.SelectedDriveKey;
             SwitchNavPage("STAGNANT");
+        }
+
+        private Border BuildInteractiveSpaceTreemapCard(
+            IList<SpaceTreemapNode> rootNodes,
+            Stack<KeyValuePair<string, List<SpaceTreemapNode>>> drillStack,
+            string rootBreadcrumbTitle,
+            double canvasHeight,
+            Action<SpaceTreemapNode> onRelocate,
+            Action<SpaceTreemapNode> onWhitelist)
+        {
+            IList<SpaceTreemapNode> displayNodes = rootNodes;
+            string currentCrumb = rootBreadcrumbTitle;
+            if (drillStack != null && drillStack.Count > 0)
+            {
+                KeyValuePair<string, List<SpaceTreemapNode>> top = drillStack.Peek();
+                if (top.Value != null && top.Value.Count > 0)
+                {
+                    displayNodes = top.Value;
+                    currentCrumb = rootBreadcrumbTitle + "  ›  " + top.Key;
+                }
+                else
+                {
+                    drillStack.Clear();
+                }
+            }
+
+            if (displayNodes == null || displayNodes.Count == 0)
+                return null;
+
+            Border card = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = Brushes.White,
+                BorderBrush = BrDivider,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 8, 10, 10),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+
+            StackPanel outer = new StackPanel();
+            Grid hdr = new Grid { Margin = new Thickness(2, 0, 2, 6) };
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel leftTitle = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            leftTitle.Children.Add(new TextBlock
+            {
+                Text = "空间比例矩阵图",
+                FontSize = 11.4,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = BrInkPrimary,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            leftTitle.Children.Add(new TextBlock
+            {
+                Text = " · " + currentCrumb,
+                FontSize = 11.0,
+                Foreground = BrInkSecondary,
+                MaxWidth = 360,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            Grid.SetColumn(leftTitle, 0);
+            hdr.Children.Add(leftTitle);
+
+            StackPanel rightTools = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            if (drillStack != null && drillStack.Count > 0)
+            {
+                Border backBtn = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Background = BrSoftGrey,
+                    Padding = new Thickness(8, 2.5, 8, 2.5),
+                    Margin = new Thickness(0, 0, 8, 0),
+                    Cursor = Cursors.Hand,
+                    Child = new TextBlock
+                    {
+                        Text = "↑ 上一级",
+                        FontSize = 10.4,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = BrInkPrimary
+                    }
+                };
+                backBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    if (drillStack.Count > 0)
+                    {
+                        drillStack.Pop();
+                        RebuildWorkbenchList();
+                    }
+                };
+                rightTools.Children.Add(backBtn);
+            }
+            rightTools.Children.Add(new TextBlock
+            {
+                Text = "左键下钻子目录 · 右键快捷操作",
+                FontSize = 10.2,
+                Foreground = BrInkMuted,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            Grid.SetColumn(rightTools, 1);
+            hdr.Children.Add(rightTools);
+            outer.Children.Add(hdr);
+
+            SpaceTreemapVisualHost host = new SpaceTreemapVisualHost
+            {
+                Height = canvasHeight,
+                HorizontalAlignment = HorizontalAlignment.Stretch
+            };
+            host.CanNavigateUp = delegate { return drillStack != null && drillStack.Count > 0; };
+            host.OnRequestNavigateUp = delegate
+            {
+                if (drillStack != null && drillStack.Count > 0)
+                {
+                    drillStack.Pop();
+                    RebuildWorkbenchList();
+                }
+            };
+            host.OnNodeLeftClicked = delegate(SpaceTreemapNode clicked)
+            {
+                if (clicked == null || string.IsNullOrEmpty(clicked.FullPath)) return;
+                if (clicked.IsDirectory && System.IO.Directory.Exists(clicked.FullPath))
+                {
+                    List<SpaceTreemapNode> subNodes = SpaceTreemapEngine.ScanDirectoryChildrenNodes(clicked.FullPath, 48);
+                    if (subNodes.Count > 0 && drillStack != null)
+                    {
+                        string shortCrumb = System.IO.Path.GetFileName(clicked.FullPath.TrimEnd('\\'));
+                        if (string.IsNullOrEmpty(shortCrumb)) shortCrumb = clicked.Title;
+                        drillStack.Push(new KeyValuePair<string, List<SpaceTreemapNode>>(shortCrumb, subNodes));
+                        RebuildWorkbenchList();
+                        return;
+                    }
+                }
+                SpaceTreemapVisualHost.OpenPathInExplorerSafe(clicked.FullPath, clicked.IsDirectory);
+            };
+            host.OnRequestRelocate = onRelocate;
+            host.OnRequestWhitelist = onWhitelist;
+            host.SetNodes(displayNodes);
+            _lastRenderedTreemapHost = host;
+
+            outer.Children.Add(host);
+            card.Child = outer;
+            return card;
+        }
+
+        public bool DrillDownTreemapForTest(bool stagnantMode, string directoryPath)
+        {
+            if (string.IsNullOrEmpty(directoryPath) || !System.IO.Directory.Exists(directoryPath))
+                return false;
+            List<SpaceTreemapNode> subNodes = SpaceTreemapEngine.ScanDirectoryChildrenNodes(directoryPath, 48);
+            if (subNodes.Count == 0)
+                return false;
+            Stack<KeyValuePair<string, List<SpaceTreemapNode>>> stack = stagnantMode ? _stagnantTreemapDrillStack : _giantTreemapDrillStack;
+            stack.Push(new KeyValuePair<string, List<SpaceTreemapNode>>(System.IO.Path.GetFileName(directoryPath.TrimEnd('\\')), subNodes));
+            RebuildWorkbenchList();
+            return true;
+        }
+
+        public bool NavigateUpTreemapForTest(bool stagnantMode)
+        {
+            Stack<KeyValuePair<string, List<SpaceTreemapNode>>> stack = stagnantMode ? _stagnantTreemapDrillStack : _giantTreemapDrillStack;
+            if (stack.Count == 0) return false;
+            stack.Pop();
+            RebuildWorkbenchList();
+            return true;
+        }
+
+        public int GetTreemapDrillDepthForTest(bool stagnantMode)
+        {
+            return (stagnantMode ? _stagnantTreemapDrillStack : _giantTreemapDrillStack).Count;
+        }
+
+        public bool HasRenderedTreemapHostForTest()
+        {
+            return _lastRenderedTreemapHost != null;
+        }
+
+        public void SwitchNavPageForTest(string pageKey, ScanReport reportForTest)
+        {
+            if (reportForTest != null)
+                _currentReport = reportForTest;
+            SwitchNavPage(pageKey);
         }
 
         public void SetOrbScanningStateForTest(bool scanning, bool nonCMode)
@@ -5304,6 +5492,50 @@ namespace SwiftClean
                 {
                     _listHost.Children.Add(BuildStagnantInlineTagBar(item));
                 }
+            }
+
+            List<SpaceTreemapNode> stagTreemapRootNodes = new List<SpaceTreemapNode>(filtered.Count);
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                StagnantItem si = filtered[i];
+                SpaceTreemapNode tn = new SpaceTreemapNode();
+                tn.Title = si.Name ?? "";
+                tn.FullPath = si.FullPath ?? "";
+                tn.TagBadge = si.CategoryBadge ?? "";
+                tn.Bytes = si.Bytes;
+                tn.IsDirectory = si.IsDirectory;
+                tn.IsHighRedundant = (si.Tier == StagnantTier.HighRedundant);
+                tn.IsProtectedOrRelocated = si.IsAutoTreasure || si.Tier == StagnantTier.TreasureHint;
+                tn.AccentKind = tn.IsHighRedundant ? 0 : (tn.IsProtectedOrRelocated ? 3 : (si.IsDirectory ? 1 : 2));
+                stagTreemapRootNodes.Add(tn);
+            }
+
+            Border stagTreemapCard = BuildInteractiveSpaceTreemapCard(
+                stagTreemapRootNodes,
+                _stagnantTreemapDrillStack,
+                "当前筛选空间分布",
+                138.0,
+                null,
+                delegate(SpaceTreemapNode wlNode)
+                {
+                    for (int k = 0; k < _stagnantReport.Items.Count; k++)
+                    {
+                        if (string.Equals(_stagnantReport.Items[k].FullPath, wlNode.FullPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            ApplyWhitelistTagToStagnantItem(_stagnantReport.Items[k], "重要文件");
+                            return;
+                        }
+                    }
+                    StagnantTagStore.AddOrUpdateTag(wlNode.FullPath, "重要文件", wlNode.Bytes, wlNode.IsDirectory, _stagnantTestWhitelistPath);
+                    _stagnantToastText = string.Format("✓ 已将「{0}」加入免扰白名单", wlNode.Title);
+                    RecalculateStagnantReportSummary();
+                    UpdateDriveAndSummaryVisuals();
+                    RebuildWorkbenchList();
+                });
+            if (stagTreemapCard != null)
+            {
+                int insertPos = Math.Min(3, _listHost.Children.Count);
+                _listHost.Children.Insert(insertPos, stagTreemapCard);
             }
         }
 
@@ -5962,9 +6194,16 @@ namespace SwiftClean
             int checkedRadarCount = 0;
             int movableTotalCount = 0;
             int movableDupCount = 0;
+            int hardlinkDupCount = 0;
+            long hardlinkDupBytes = 0;
             for (int i = 0; i < _currentReport.RadarFiles.Count; i++)
             {
                 RadarFileItem r = _currentReport.RadarFiles[i];
+                if (r.IsDuplicateCopy && r.CanHardlinkMerge && !r.IsMoved && !r.IsHardlinkMerged)
+                {
+                    hardlinkDupCount++;
+                    hardlinkDupBytes += r.Bytes;
+                }
                 if (r.CanMoveToVault && !r.IsMoved)
                 {
                     movableTotalCount++;
@@ -5990,6 +6229,7 @@ namespace SwiftClean
             Grid bg = new Grid();
             bg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             bg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            bg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             bg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             bg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             bg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -6190,7 +6430,40 @@ namespace SwiftClean
                     }
                 };
             }
-            Grid.SetColumn(btnMoveVault, 4);
+            if (hardlinkDupCount > 0)
+            {
+                ExecutionResult capturedHlRes = null;
+                Border btnHardlink = CreateProgressActionButton(
+                    "硬链合并 · " + ByteFormatter.Format(hardlinkDupBytes),
+                    BrInkPrimary,
+                    BrInkSecondary,
+                    Brushes.White,
+                    126,
+                    delegate(Action<double, string> reportProg)
+                    {
+                        reportProg(0.25, "正在原子硬链合并...");
+                        capturedHlRes = _engine.ExecuteDuplicateHardlinkMerge(_currentReport, false);
+                        reportProg(0.95, "复核 MFT 物理簇...");
+                        return capturedHlRes != null && capturedHlRes.Success;
+                    },
+                    delegate(bool okHl)
+                    {
+                        if (capturedHlRes != null && capturedHlRes.ReclaimedPhysicalBytes > 0)
+                        {
+                            _kineticChamber.TriggerDetonation(capturedHlRes.ReclaimedPhysicalBytes);
+                            TriggerFullScreenBurstFromChamber();
+                        }
+                        UpdateDriveAndSummaryVisuals();
+                        RebuildWorkbenchList();
+                    });
+                btnHardlink.Margin = new Thickness(0, 0, 6, 0);
+                AttachDarkHoverTip(btnHardlink, "同卷重复大包无损硬链合并（省空间不删文件）",
+                    "把完全相同的重复安装包、压缩包或只读 AI 模型合并指向同一份物理存储，两处原文件夹照常打开读取，立省双倍空间。");
+                Grid.SetColumn(btnHardlink, 4);
+                bg.Children.Add(btnHardlink);
+            }
+
+            Grid.SetColumn(btnMoveVault, 5);
             bg.Children.Add(btnMoveVault);
             bar.Child = bg;
             _listHost.Children.Add(bar);
@@ -6418,6 +6691,60 @@ namespace SwiftClean
             string targetDrive = (_currentScope == ExecutionScope.SandboxTargetRange)
                 ? System.IO.Path.Combine(System.IO.Path.GetTempPath(), "SwiftClean_TargetAppsDrive\\")
                 : (string.IsNullOrEmpty(_currentReport.VaultDriveName) ? "D:\\" : _currentReport.VaultDriveName);
+
+            List<SpaceTreemapNode> giantTreemapNodes = new List<SpaceTreemapNode>(_currentReport.GiantDirectories.Count);
+            for (int i = 0; i < _currentReport.GiantDirectories.Count; i++)
+            {
+                GiantDirectoryItem gdItem = _currentReport.GiantDirectories[i];
+                SpaceTreemapNode gn = new SpaceTreemapNode();
+                gn.Title = gdItem.DirectoryName ?? "";
+                gn.FullPath = gdItem.FullPath ?? "";
+                gn.TagBadge = gdItem.GovernanceTag ?? "";
+                gn.Bytes = gdItem.TotalBytes;
+                gn.IsDirectory = true;
+                gn.IsProtectedOrRelocated = (gdItem.GovernanceTag ?? "").IndexOf("已搬", StringComparison.Ordinal) >= 0 || !gdItem.CanQuickRelocate && !gdItem.IsOrphanAppDataCandidate && gdItem.GovernanceTag != "放心去清理";
+                gn.IsHighRedundant = gdItem.GovernanceTag == "放心去清理" || gdItem.IsOrphanAppDataCandidate;
+                gn.AccentKind = gn.IsHighRedundant ? 0 : (gdItem.CanQuickRelocate ? 1 : ((gdItem.GovernanceTag ?? "").IndexOf("已搬", StringComparison.Ordinal) >= 0 ? 3 : 2));
+                giantTreemapNodes.Add(gn);
+            }
+
+            Border giantTreemapCard = BuildInteractiveSpaceTreemapCard(
+                giantTreemapNodes,
+                _giantTreemapDrillStack,
+                "全盘大目录矩阵",
+                156.0,
+                delegate(SpaceTreemapNode relocNode)
+                {
+                    StructuralAdviceItem customAdv;
+                    string rejectWhy;
+                    if (_engine.CreateCustomRelocationAdvice(_currentScope, _currentReport.ScopeRoot, relocNode.FullPath, targetDrive, out customAdv, out rejectWhy))
+                    {
+                        bool exists = false;
+                        for (int k = 0; k < _currentReport.StructuralAdvices.Count; k++)
+                        {
+                            if (string.Equals(_currentReport.StructuralAdvices[k].TargetPath, customAdv.TargetPath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if (!exists)
+                            _currentReport.StructuralAdvices.Insert(0, customAdv);
+                        _labBannerStatus = "✓ 已加入搬家列表，点击右侧按钮即可直接无损搬迁：" + customAdv.TargetPath;
+                        UpdateDriveAndSummaryVisuals();
+                        SwitchNavPage("LAB");
+                    }
+                    else
+                    {
+                        _labBannerStatus = "安全保护提示：" + rejectWhy;
+                        SwitchNavPage("LAB");
+                    }
+                },
+                null);
+            if (giantTreemapCard != null)
+            {
+                _listHost.Children.Add(giantTreemapCard);
+            }
 
             for (int i = 0; i < _currentReport.GiantDirectories.Count; i++)
             {
@@ -7272,6 +7599,91 @@ namespace SwiftClean
             labBar.Child = lg;
             _listHost.Children.Add(labBar);
 
+            // P2-2: 零后台常驻（0 MB 内存）每周静默清纯缓存系统计划任务卡片
+            bool taskEnabled = CleanEngine.QueryWeeklySafeSlimTaskEnabled(_currentScope, _currentReport.ScopeRoot);
+            Border schedCard = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = Brushes.White,
+                BorderBrush = BrDivider,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 8, 12, 8),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            Grid sg = new Grid();
+            sg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            sg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel sLeft = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            StackPanel sTitleRow = new StackPanel { Orientation = Orientation.Horizontal };
+            sTitleRow.Children.Add(new TextBlock
+            {
+                Text = "每周日静默清纯缓存（零后台常驻 · 平时 0.0 MB 内存）",
+                FontSize = 11.8,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = BrInkPrimary
+            });
+            Border sBadge = new Border
+            {
+                CornerRadius = new CornerRadius(4),
+                Background = taskEnabled ? new SolidColorBrush(Color.FromRgb(0xDC, 0xFC, 0xE7)) : BrSoftGrey,
+                Padding = new Thickness(6, 1.5, 6, 1.5),
+                Margin = new Thickness(7, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = taskEnabled ? "已开启" : "未开启",
+                    FontSize = 9.8,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = taskEnabled ? new SolidColorBrush(Color.FromRgb(0x16, 0x65, 0x34)) : BrInkMuted
+                }
+            };
+            sTitleRow.Children.Add(sBadge);
+            sLeft.Children.Add(sTitleRow);
+            sLeft.Children.Add(new TextBlock
+            {
+                Text = "借用 Windows 系统自带计划任务每周日 12:30 秒开秒退清理 Temp 与网页渲染纯缓存，绝不常驻托盘，绝不碰聊天与个人文件。",
+                FontSize = 10.6,
+                Foreground = BrInkSecondary,
+                Margin = new Thickness(0, 2, 10, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            Grid.SetColumn(sLeft, 0);
+            sg.Children.Add(sLeft);
+
+            Border btnToggleTask = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Background = taskEnabled ? BrSoftGrey : BrInkPrimary,
+                BorderBrush = taskEnabled ? BrDivider : BrInkPrimary,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(11, 5, 11, 5),
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = taskEnabled ? "关闭定时清理" : "开启每周清理",
+                    FontSize = 10.8,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = taskEnabled ? BrInkPrimary : Brushes.White
+                }
+            };
+            btnToggleTask.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                string curExe = Process.GetCurrentProcess().MainModule != null
+                    ? Process.GetCurrentProcess().MainModule.FileName
+                    : Assembly.GetExecutingAssembly().Location;
+                string taskMsg;
+                CleanEngine.SetWeeklySafeSlimTaskEnabled(_currentScope, _currentReport.ScopeRoot, curExe, !taskEnabled, out taskMsg);
+                _labBannerStatus = taskMsg;
+                RebuildWorkbenchList();
+            };
+            Grid.SetColumn(btnToggleTask, 1);
+            sg.Children.Add(btnToggleTask);
+            schedCard.Child = sg;
+            _listHost.Children.Add(schedCard);
+
             if (_currentReport.StructuralAdvices.Count == 0)
             {
                 _listHost.Children.Add(new TextBlock
@@ -7330,7 +7742,9 @@ namespace SwiftClean
                 if (!item.IsHibernationRule && !string.IsNullOrEmpty(item.BlockingProcessSummary))
                 {
                     string shortState;
-                    if (item.IsDriverCleanupRule || item.IsWinSxSCleanupRule || item.IsWindowsOldRule || item.IsOnlinePartitionExtendRule || item.IsWslDistroRelocationRule)
+                    if (item.IsDriverCleanupRule || item.IsWinSxSCleanupRule || item.IsWindowsOldRule ||
+                        item.IsVssShadowCleanupRule || item.IsSearchIndexCompactRule ||
+                        item.IsOnlinePartitionExtendRule || item.IsWslDistroRelocationRule)
                     {
                         shortState = item.BlockingProcessSummary;
                     }
@@ -7483,6 +7897,8 @@ namespace SwiftClean
                 else if (item.IsVhdxCompactionRule) execLabel = "瘦身释放";
                 else if (item.IsSqliteVacuumRule) execLabel = "无损紧缩";
                 else if (item.IsDriverCleanupRule) execLabel = "删淘汰版";
+                else if (item.IsVssShadowCleanupRule) execLabel = "清旧还原点";
+                else if (item.IsSearchIndexCompactRule) execLabel = "紧缩索引库";
                 else if (item.IsWinSxSCleanupRule) execLabel = item.IsProcessRunning ? "待重启后清" : "直接清理";
                 else if (item.IsWindowsOldRule) execLabel = "直接清理";
                 else execLabel = item.IsAlreadyJunction ? "迁回 C 盘" : (item.IsProcessRunning ? "重检占用" : ("搬到 " + shortDestDrive + " 盘"));
@@ -7711,6 +8127,18 @@ namespace SwiftClean
                                 if (okOld) asyncReclaimedBytes = capturedItem.PotentialSaveBytes;
                                 return okOld;
                             }
+                            if (capturedItem.IsVssShadowCleanupRule)
+                            {
+                                bool okVss = _engine.ExecuteVssShadowCleanupViaUac(capturedScope, capturedItem, reportProg, out asyncResultMsg);
+                                if (okVss) asyncReclaimedBytes = capturedItem.PotentialSaveBytes;
+                                return okVss;
+                            }
+                            if (capturedItem.IsSearchIndexCompactRule)
+                            {
+                                bool okIdx = _engine.ExecuteSearchIndexCompactViaUac(capturedScope, capturedItem, reportProg, out asyncResultMsg);
+                                if (okIdx) asyncReclaimedBytes = capturedItem.PotentialSaveBytes;
+                                return okIdx;
+                            }
                             if (capturedItem.IsAlreadyJunction)
                             {
                                 reportProg(0.20, "正在无损迁回...");
@@ -7743,6 +8171,7 @@ namespace SwiftClean
                             }
                             if (okExec && (capturedItem.IsHibernationRule || capturedItem.IsPagefileTuningRule ||
                                 capturedItem.IsVhdxCompactionRule || capturedItem.IsDriverCleanupRule ||
+                                capturedItem.IsVssShadowCleanupRule || capturedItem.IsSearchIndexCompactRule ||
                                 capturedItem.IsWinSxSCleanupRule || capturedItem.IsWindowsOldRule ||
                                 capturedItem.IsKnownFolderRedirectRule || capturedItem.IsWslDistroRelocationRule ||
                                 capturedItem.IsOnlinePartitionExtendRule))
@@ -8512,17 +8941,10 @@ namespace SwiftClean
 
             SetCrimsonPressScale(0.972);
 
-            // 默认「迁入后悔仓」安全模式下无需长按蓄力：单击即可启动按钮内按压式平滑进度条直接清理！
+            // 默认「迁入后悔仓」安全模式下无需任何前置假蓄力等待：单击 0ms 立即进入真实内核清理，并实时回传真实文件/字节进度！
             if (_useSafeVaultMode)
             {
-                _isAutoRunningCrimson = true;
-                _isHoldingShred = true;
-                _holdStartUtc = DateTime.UtcNow;
-                if (!_holdLoopHooked)
-                {
-                    CompositionTarget.Rendering += OnHoldFrameTick;
-                    _holdLoopHooked = true;
-                }
+                ExecuteShreddingNow();
                 return;
             }
 
@@ -8540,12 +8962,23 @@ namespace SwiftClean
         private void OnHoldButtonUp(object sender, MouseButtonEventArgs e)
         {
             e.Handled = true;
+            if (!_isHoldingShred)
+            {
+                SetCrimsonPressScale(1.0);
+                return;
+            }
             if (_isAutoRunningCrimson) return;
             CancelHoldCharge();
         }
 
         private void OnHoldButtonLeave(object sender, MouseEventArgs e)
         {
+            if (!_isHoldingShred)
+            {
+                if (e.LeftButton == MouseButtonState.Released)
+                    SetCrimsonPressScale(1.0);
+                return;
+            }
             if (_isAutoRunningCrimson) return;
             if (_isHoldingShred && e.LeftButton == MouseButtonState.Released)
                 CancelHoldCharge();
@@ -8593,7 +9026,7 @@ namespace SwiftClean
 
             double fullW = _btnHoldCrimson.ActualWidth > 10 ? _btnHoldCrimson.ActualWidth : 280;
             _holdProgressFill.Width = fullW * p;
-            _txtHoldAction.Text = string.Format("正在清理释放  {0}%", (int)Math.Round(p * 100.0));
+            _txtHoldAction.Text = string.Format("按住确认粉碎  {0}%", (int)Math.Round(p * 100.0));
             _kineticChamber.SetHoldProgress(p, GetCurrentlyCheckedBytes());
 
             if (p >= 1.0)
@@ -8607,20 +9040,68 @@ namespace SwiftClean
         {
             if (_currentReport == null || _isExecutingClean) return;
             _isExecutingClean = true;
+            SetCrimsonPressScale(1.0);
             ScanReport reportRef = _currentReport;
             bool safeModeSnap = _useSafeVaultMode;
+            long plannedBytesSnap = GetCurrentlyCheckedBytes();
+            double btnFullW = (_btnHoldCrimson != null && _btnHoldCrimson.ActualWidth > 10) ? _btnHoldCrimson.ActualWidth : 280.0;
+
+            if (_holdProgressFill != null)
+                _holdProgressFill.Width = btnFullW * 0.04;
             if (_txtHoldAction != null)
-                _txtHoldAction.Text = "正在后台安全释放空间，请稍候...";
+                _txtHoldAction.Text = "正在启动内核释放...";
+
+            int uiDispatchPending = 0;
+            int latestDone = 0;
+            int latestTotal = 1;
+            long latestBytes = 0;
 
             Task.Run(delegate
             {
-                ExecutionResult res = _engine.ExecuteSelected(reportRef, safeModeSnap);
+                ExecutionResult res = _engine.ExecuteSelected(
+                    reportRef,
+                    safeModeSnap,
+                    delegate(int doneFiles, int totalFiles, long reclaimedSoFar, string ruleTitle)
+                    {
+                        Volatile.Write(ref latestDone, doneFiles);
+                        Volatile.Write(ref latestTotal, Math.Max(1, totalFiles));
+                        Interlocked.Exchange(ref latestBytes, reclaimedSoFar);
+
+                        if (Interlocked.CompareExchange(ref uiDispatchPending, 1, 0) == 0)
+                        {
+                            Dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                Interlocked.Exchange(ref uiDispatchPending, 0);
+                                if (!_isExecutingClean) return;
+                                int d = Volatile.Read(ref latestDone);
+                                int t = Math.Max(1, Volatile.Read(ref latestTotal));
+                                long b = Interlocked.Read(ref latestBytes);
+                                double ratio = Math.Max(0.04, Math.Min(0.99, (double)d / t));
+                                if (_holdProgressFill != null)
+                                    _holdProgressFill.Width = btnFullW * ratio;
+                                if (_txtHoldAction != null)
+                                {
+                                    _txtHoldAction.Text = b > 0
+                                        ? string.Format("正在释放 {0}/{1} · 已省 {2}", d, t, ByteFormatter.Format(b))
+                                        : string.Format("正在校验清理 {0}/{1}...", d, t);
+                                }
+                                if (_kineticChamber != null)
+                                    _kineticChamber.SetHoldProgress(ratio, Math.Max(plannedBytesSnap, b));
+                            }));
+                        }
+                    });
+
                 long totalB = 0, freeB = 0;
                 Win32Native.GetDriveCapacity("C:\\", out totalB, out freeB);
 
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     _isExecutingClean = false;
+                    if (_holdProgressFill != null)
+                        _holdProgressFill.Width = 0;
+                    if (_kineticChamber != null)
+                        _kineticChamber.SetHoldProgress(0.0, 0);
+
                     if (!string.IsNullOrEmpty(res.VaultManifestPath))
                         _lastVaultManifestPath = res.VaultManifestPath;
 
@@ -10596,6 +11077,8 @@ namespace SwiftClean
             StackPanel verRows = new StackPanel();
             string[][] logs = new string[][]
             {
+                new string[] { "9.0.0", "跨代瘦身总引擎：微信与只读AI大包原子硬链无损合并、四大系统黑洞直清、桌面软件WOF压实、MFT秒扫、空间矩阵图与零驻留周清", "2026-12-08" },
+                new string[] { "8.7.2", "内核级清理提速引擎：批式常驻预写日志、单句柄独占原子搬移防虚报、4核并发释放与实时进度流反馈", "2026-12-05" },
                 new string[] { "8.7.1", "图文手册升级双模路由（单文件直达官网在线高清图文+GIF手册，完整便携包自动识别同目录离线版，EXE零增肥）", "2026-12-01" },
                 new string[] { "8.7.0", "上线启动后主动纸感版本升级卡片、多行完整更新亮点清单、行内验签进度条与翠绿顶栏升级胶囊", "2026-11-30" },
                 new string[] { "8.6.0", "上线非系统盘「空间深度分析」冷文件透视、左侧四象限全同步、旋转球再次点击即停及轻盈白名单免扰机制", "2026-11-30" },

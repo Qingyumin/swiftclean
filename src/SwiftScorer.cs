@@ -51,7 +51,7 @@ namespace SwiftClean
             // 对于 100% 纯瞬态缓存 (DirectShred)，即便今日刚产生也是纯废料，赋予保底冷度基数 14 分
             int safeDays = Math.Max(0, idleDays);
             double rawC = 35.0 * (Math.Log(1.0 + safeDays) / Math.Log(1.0 + 180.0));
-            int cFloor = (!isSandboxScaled && channel == ReclaimChannel.DirectShred) ? 16 : 0;
+            int cFloor = (!isSandboxScaled && (channel == ReclaimChannel.DirectShred || channel == ReclaimChannel.HardLinkDedup)) ? 16 : 0;
             int cScore = Clamp(Math.Max(cFloor, (int)Math.Round(rawC)), 0, 35);
 
             // 3. 可逆安全分 R (0..25)
@@ -60,9 +60,9 @@ namespace SwiftClean
             {
                 rScore = hasReproducibleLockfile ? 25 : 24;
             }
-            else if (channel == ReclaimChannel.WofCompress)
+            else if (channel == ReclaimChannel.WofCompress || channel == ReclaimChannel.HardLinkDedup)
             {
-                rScore = 23;
+                rScore = 24;
             }
             else if (channel == ReclaimChannel.CrossDriveVault)
             {
